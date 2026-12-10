@@ -63,12 +63,22 @@ fun MapLibreMapView(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    LaunchedEffect(context) {
+    var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
+    val mapView = remember(context) {
+        // MapLibre.getInstance MUST run synchronously before constructing MapView(context)
         MapLibre.getInstance(context.applicationContext)
         runCatching {
             OfflineManager.getInstance(context.applicationContext)
                 .setMaximumAmbientCacheSize(MapTilePolicy.OPENFREEMAP_MAX_BYTES, null)
         }
+        HttpRequestUtil.setOkHttpClient(
+            buildMapTilesHttpClient(
+                tilesOverTor = tilesOverTor,
+                torSocksPort = torSocksPort,
+                onTileBlockedOverTor = onTileBlockedOverTor,
+            )
+        )
+        MapView(context).apply { onCreate(null) }
     }
 
     LaunchedEffect(tilesOverTor, torSocksPort) {
@@ -79,11 +89,6 @@ fun MapLibreMapView(
                 onTileBlockedOverTor = onTileBlockedOverTor,
             )
         )
-    }
-
-    var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
-    val mapView = remember(context) {
-        MapView(context).apply { onCreate(null) }
     }
 
     DisposableEffect(lifecycleOwner, mapView) {

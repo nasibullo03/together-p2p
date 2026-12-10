@@ -146,7 +146,7 @@ object CryptoEngine {
         val expanded = ByteArray(64)
         sha512.doFinal(expanded, 0)
         expanded[0] = (expanded[0].toInt() and 0xF8).toByte()
-        expanded[31] = ((expanded[31].toInt() and 0x3F) or 0x40).toByte()
+        expanded[31] = ((expanded[31].toInt() and 0x7F) or 0x40).toByte()
         val encoded = Base64.getEncoder().encodeToString(expanded)
         expanded.fill(0)
         return "ED25519-V3:$encoded"

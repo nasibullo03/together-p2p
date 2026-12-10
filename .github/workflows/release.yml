@@ -35,6 +35,7 @@ jobs:
           TOGETHER_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           TOGETHER_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          chmod +x gradlew
           ./gradlew :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest :app:assembleGithubRelease :app:assemblePlayRelease
 
       - name: Prepare artifacts, checksums, and verify signatures

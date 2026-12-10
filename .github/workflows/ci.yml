@@ -14,7 +14,7 @@ jobs:
 
       - name: Check for accidental secrets
         run: |
-          if git ls-files | grep -E '\.(jks|keystore|p12|pem|key)$|keystore\.properties|local\.properties'; then
+          if git ls-files | grep -E '\.(jks|keystore|p12|pem|key|apk|aab)$|keystore\.properties|local\.properties|\.env'; then
             echo "ERROR: Signing keystore or properties file is tracked in git!"
             exit 1
           fi
@@ -27,25 +27,32 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Run unit tests (github & play flavors)
-        run: ./gradlew :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest
 
       - name: Assemble debug APKs & verify 16KB ELF alignment
         run: |
+          chmod +x gradlew
           ./gradlew :app:assembleGithubDebug :app:assemblePlayDebug
-          python3 -c "
+          python3 - <<'EOF'
           import zipfile, struct
-          for apk in ['app/build/outputs/apk/github/debug/app-github-debug.apk', 'app/build/outputs/apk/play/debug/app-play-debug.apk']:
+          apks = [
+              "app/build/outputs/apk/github/debug/app-github-debug.apk",
+              "app/build/outputs/apk/play/debug/app-play-debug.apk",
+          ]
+          for apk in apks:
               with zipfile.ZipFile(apk) as z:
                   for info in z.infolist():
-                      if info.filename.endswith('.so'):
+                      if info.filename.endswith(".so"):
                           data = z.read(info.filename)
-                          if data[:4] == b'\x7fELF' and data[4] == 2:
-                              e_phoff, = struct.unpack_from('<Q', data, 32)
-                              e_phentsize, e_phnum = struct.unpack_from('<HH', data, 54)
+                          if data[:4] == b"\x7fELF" and data[4] == 2:
+                              e_phoff, = struct.unpack_from("<Q", data, 32)
+                              e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
                               for idx in range(e_phnum):
                                   off = e_phoff + idx * e_phentsize
-                                  p_type, _, _, _, _, _, _, p_align = struct.unpack_from('<IIQQQQQQ', data, off)
+                                  p_type, _, _, _, _, _, _, p_align = struct.unpack_from("<IIQQQQQQ", data, off)
                                   if p_type == 1 and p_align < 0x4000:
-                                      raise SystemExit(f'16KB alignment failed: {info.filename} in {apk}')
-          print('ALL_SO_16KB_ALIGNED')
-          "
+                                      raise SystemExit(f"16KB alignment failed: {info.filename} in {apk}")
+          print("ALL_SO_16KB_ALIGNED")
+          EOF

@@ -74,9 +74,6 @@ class CryptoEngineTest {
         assertTrue("Expected .onion suffix, got $onion", onion.endsWith(".onion"))
         assertEquals(62, onion.length) // 56 base32 chars + ".onion"
         assertTrue(CryptoEngine.isValidTorV3Address(onion))
-
-        val addOnionKey = CryptoEngine.ed25519SeedToTorAddOnionKey(seedA)
-        assertTrue(addOnionKey.startsWith("ED25519-V3:"))
     }
 
     @Test

@@ -10,9 +10,8 @@ import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import dev.together.p2p.MainActivity
-import dev.together.p2p.crypto.KeyStoreWrapper
+import dev.together.p2p.TogetherApp
 import dev.together.p2p.location.LocationForegroundService
-import dev.together.p2p.storage.SecurePrefsStore
 
 enum class BootRestoreOutcome {
     SKIPPED_DISABLED,
@@ -52,7 +51,7 @@ class BootRestoreWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        val prefs = SecurePrefsStore(applicationContext, KeyStoreWrapper())
+        val prefs = TogetherApp.from(applicationContext).container.prefsStore
         val settings = prefs.loadSettings()
         val isPaired = prefs.loadPairConfig() != null
         val permissions = PermissionStateChecker.check(applicationContext)

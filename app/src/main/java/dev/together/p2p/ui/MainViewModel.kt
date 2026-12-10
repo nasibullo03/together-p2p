@@ -2,22 +2,19 @@ package dev.together.p2p.ui
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import dev.together.p2p.crypto.KeyStoreWrapper
+import dev.together.p2p.TogetherApp
 import dev.together.p2p.location.LocationForegroundService
 import dev.together.p2p.location.SystemLocationTracker
 import dev.together.p2p.permissions.OemAutostartNavigator
 import dev.together.p2p.permissions.PermissionStateChecker
 import dev.together.p2p.protocol.PeerMessage
-import dev.together.p2p.storage.AppDatabase
+import dev.together.p2p.storage.AppSettings
 import dev.together.p2p.storage.AvatarProcessor
-import dev.together.p2p.storage.OutboxRepository
-import dev.together.p2p.storage.SecurePrefsStore
-import dev.together.p2p.tor.PeerChannelManager
-import dev.together.p2p.tor.TorTransportManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -27,23 +24,16 @@ import java.io.File
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val prefsStore = SecurePrefsStore(application, KeyStoreWrapper())
-    private val database = AppDatabase.createEncrypted(application, prefsStore.getOrCreateDbPassphrase())
-    private val outboxRepository = OutboxRepository(database.outboxDao())
-    private val torManager = TorTransportManager(application, viewModelScope)
-    private val channelManager = PeerChannelManager(
-        context = application,
-        scope = viewModelScope,
-        prefsStore = prefsStore,
-        outboxRepository = outboxRepository,
-        partnerDao = database.partnerDao(),
-        torManager = torManager,
-    )
+    private val container = TogetherApp.from(application).container
+    private val prefsStore = container.prefsStore
+    private val torManager = container.torManager
+    private val channelManager = container.peerChannelManager
+
     private val locationTracker = SystemLocationTracker(application) { loc ->
         coordinator.updateSelfLocation(loc.latitude, loc.longitude, if (loc.hasAccuracy()) loc.accuracy else 20f)
     }
 
-    val coordinator = AppStateCoordinator(prefsStore, outboxRepository, database.partnerDao())
+    val coordinator = AppStateCoordinator(prefsStore) { container.outboxRepository() }
     val state: StateFlow<AppUiState> = coordinator.state
 
     init {
@@ -51,7 +41,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshPermissions()
 
         viewModelScope.launch {
-            database.partnerDao().observePartnerState().collect { partner ->
+            container.observePartnerState().collect { partner ->
                 coordinator.updatePartnerState(partner)
             }
         }
@@ -81,6 +71,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 coordinator.updateSelfLocation(loc.latitude, loc.longitude, if (loc.hasAccuracy()) loc.accuracy else 20f)
             }
         }
+    }
+
+    fun onActivityStarted() {
+        refreshPermissions()
+        val st = coordinator.state.value
+        if (!st.settings.appSettings.isInvisiblePaused &&
+            (st.permissions.fineLocation || st.permissions.coarseLocation)
+        ) {
+            locationTracker.start(15_000L, 10f)
+        }
+    }
+
+    fun onActivityStopped() {
+        locationTracker.stop()
     }
 
     fun startPeerAndTrackingIfReady() {
@@ -117,10 +121,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveDisplayNameAndSync(name: String) {
         coordinator.saveProfile(name, null, null)
         viewModelScope.launch(Dispatchers.IO) {
-            val ctx = getApplication<Application>()
-            val file = File(ctx.filesDir, "self_avatar.webp")
-            val avatarBytes = if (file.exists()) file.readBytes() else ByteArray(0)
-            sendProfileToPartner(avatarBytes, coordinator.state.value.profile.avatarSha256)
+            sendProfileToPartner(ByteArray(0), coordinator.state.value.profile.avatarSha256)
         }
     }
 
@@ -172,12 +173,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         coordinator.updateAppSettings { it.copy(isInvisiblePaused = nextPaused) }
         val ctx = getApplication<Application>()
         if (nextPaused) {
-            ctx.startService(
-                android.content.Intent(ctx, LocationForegroundService::class.java).apply {
-                    action = LocationForegroundService.ACTION_PAUSE
-                }
-            )
             locationTracker.stop()
+            runCatching {
+                ContextCompat.startForegroundService(
+                    ctx,
+                    Intent(ctx, LocationForegroundService::class.java).apply {
+                        action = LocationForegroundService.ACTION_PAUSE
+                    }
+                )
+            }
         } else {
             startPeerAndTrackingIfReady()
         }
@@ -187,15 +191,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val nextLive = !coordinator.state.value.settings.appSettings.liveModeEnabled
         coordinator.updateAppSettings { it.copy(liveModeEnabled = nextLive) }
         val ctx = getApplication<Application>()
-        if (nextLive && !coordinator.state.value.settings.appSettings.isInvisiblePaused) {
+        val st = coordinator.state.value
+        if (!st.settings.appSettings.isInvisiblePaused &&
+            (st.permissions.fineLocation || st.permissions.coarseLocation)
+        ) {
+            val serviceAction = if (nextLive) {
+                LocationForegroundService.ACTION_LIVE
+            } else {
+                LocationForegroundService.ACTION_BALANCED
+            }
             runCatching {
                 ContextCompat.startForegroundService(
                     ctx,
-                    android.content.Intent(ctx, LocationForegroundService::class.java).apply {
-                        action = LocationForegroundService.ACTION_LIVE
+                    Intent(ctx, LocationForegroundService::class.java).apply {
+                        action = serviceAction
                     }
                 )
             }
+        }
+    }
+
+    fun updateSettingsAndApply(transform: (AppSettings) -> AppSettings) {
+        val prev = coordinator.state.value.settings.appSettings
+        coordinator.updateAppSettings(transform)
+        val next = coordinator.state.value.settings.appSettings
+        val torChanged = prev.bridgeMode != next.bridgeMode ||
+            prev.customBridgeLines != next.customBridgeLines ||
+            prev.onionRotationEnabled != next.onionRotationEnabled
+        if (torChanged) {
+            container.reconfigureTorIfActive()
         }
     }
 
@@ -213,20 +237,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun handleIncomingPairingUri(rawUri: String?) {
         if (rawUri.isNullOrBlank()) return
         if (rawUri.startsWith("tg2p://pair")) {
-            coordinator.importPartnerCode(rawUri)
-            if (coordinator.state.value.destination == AppDestination.MAIN_MAP) {
-                coordinator.navigate(AppDestination.PAIRING)
+            if (coordinator.state.value.pairingStep == PairingStep.PAIRED) {
+                coordinator.requestOverwriteWithUri(rawUri)
+            } else {
+                coordinator.importPartnerCode(rawUri)
             }
         }
     }
 
+    fun resetPairingAndRestartTor() {
+        coordinator.resetPairing()
+        container.torManager.stop()
+    }
+
     fun wipeAllData() {
         viewModelScope.launch {
-            channelManager.stopAll()
             locationTracker.stop()
-            getApplication<Application>().stopService(LocationForegroundService.startIntent(getApplication()))
+            val ctx = getApplication<Application>()
+            runCatching { ctx.stopService(LocationForegroundService.startIntent(ctx)) }
             withContext(Dispatchers.IO) {
-                coordinator.wipeAll(database)
+                container.wipeAllData()
+                coordinator.resetAfterWipe()
             }
             coordinator.ensureIdentityKeys()
         }
@@ -234,8 +265,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         locationTracker.stop()
-        channelManager.stopAll()
-        database.close()
+        // Shared TorTransportManager, PeerChannelManager, and AppDatabase remain managed by AppContainer
         super.onCleared()
     }
 }

@@ -24,6 +24,8 @@ class SystemLocationTracker(
 ) {
     private val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
     @Volatile private var listening = false
+    @Volatile private var activeIntervalMs: Long = -1L
+    @Volatile private var activeDistanceM: Float = -1f
     private var lastReportedLocation: Location? = null
 
     private val listener = object : LocationListener {
@@ -40,6 +42,9 @@ class SystemLocationTracker(
 
     @SuppressLint("MissingPermission")
     fun start(minTimeMs: Long, minDistanceMeters: Float) {
+        if (listening && activeIntervalMs == minTimeMs && activeDistanceM == minDistanceMeters) {
+            return
+        }
         stop()
         val providers = selectProviders()
         if (providers.isEmpty()) return
@@ -54,6 +59,8 @@ class SystemLocationTracker(
                 )
             }
         }
+        activeIntervalMs = minTimeMs
+        activeDistanceM = minDistanceMeters
         listening = true
     }
 
@@ -61,6 +68,29 @@ class SystemLocationTracker(
         if (!listening) return
         runCatching { locationManager.removeUpdates(listener) }
         listening = false
+        activeIntervalMs = -1L
+        activeDistanceM = -1f
+    }
+
+    @SuppressLint("MissingPermission")
+    fun requestFreshFix(onFix: (Location?) -> Unit) {
+        val providers = selectProviders()
+        val provider = providers.firstOrNull()
+        if (provider != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val handled = runCatching {
+                locationManager.getCurrentLocation(
+                    provider,
+                    null,
+                    context.mainExecutor,
+                ) { loc ->
+                    if (loc != null) lastReportedLocation = loc
+                    onFix(loc ?: getBestLastKnownLocation())
+                }
+                true
+            }.getOrDefault(false)
+            if (handled) return
+        }
+        onFix(getBestLastKnownLocation())
     }
 
     @SuppressLint("MissingPermission")

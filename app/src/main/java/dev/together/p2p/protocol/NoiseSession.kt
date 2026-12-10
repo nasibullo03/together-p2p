@@ -23,11 +23,12 @@ class NoiseSession private constructor(
 
     private val sendCounter = AtomicLong(0L)
     private val recvCounter = AtomicLong(0L)
+    private val encryptLock = Any()
     @Volatile private var closed = false
 
     fun keyFingerprint(): String = fingerprint
 
-    fun encryptMessage(message: PeerMessage): ByteArray {
+    fun encryptMessage(message: PeerMessage): ByteArray = synchronized(encryptLock) {
         check(!closed) { "Session is closed" }
         val seq = sendCounter.getAndIncrement()
         val padded = FrameCodec.padToBucket(PeerMessage.encode(message))

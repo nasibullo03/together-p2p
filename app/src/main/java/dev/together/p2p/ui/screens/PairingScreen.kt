@@ -62,6 +62,7 @@ fun PairingScreen(
     onImportPartnerCode: (String) -> Unit,
     onFinalizeMutualExchange: () -> Unit,
     onConfirmSasMatch: () -> Unit,
+    onResetPairing: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -121,6 +122,7 @@ fun PairingScreen(
                     emojis = state.sasEmojis,
                     digits = state.sasDigits.orEmpty(),
                     onConfirmSasMatch = onConfirmSasMatch,
+                    onResetPairing = onResetPairing,
                 )
             } else {
                 Text(
@@ -282,6 +284,7 @@ private fun SasVerificationSection(
     emojis: List<String>,
     digits: String,
     onConfirmSasMatch: () -> Unit,
+    onResetPairing: () -> Unit,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -322,6 +325,12 @@ private fun SasVerificationSection(
                     .height(52.dp),
             ) {
                 Text("Коды совпадают — активировать")
+            }
+            OutlinedButton(
+                onClick = onResetPairing,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Коды не совпадают / Начать заново")
             }
         }
     }

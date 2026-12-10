@@ -3,7 +3,6 @@ package dev.together.p2p.crypto
 import org.bouncycastle.crypto.agreement.X25519Agreement
 import org.bouncycastle.crypto.digests.SHA256Digest
 import org.bouncycastle.crypto.digests.SHA3Digest
-import org.bouncycastle.crypto.digests.SHA512Digest
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.HKDFParameters
@@ -58,6 +57,10 @@ object CryptoEngine {
         agreement.init(X25519PrivateKeyParameters(selfPriv, 0))
         val out = ByteArray(agreement.agreementSize)
         agreement.calculateAgreement(X25519PublicKeyParameters(partnerPub, 0), out, 0)
+        if (out.all { it == 0.toByte() }) {
+            out.fill(0)
+            throw IllegalArgumentException("Invalid X25519 peer public key (low-order / all-zero secret)")
+        }
         return out
     }
 
@@ -137,19 +140,6 @@ object CryptoEngine {
         raw[33] = checksum[1]
         raw[34] = ONION_VERSION_V3
         return base32Encode(raw) + ".onion"
-    }
-
-    fun ed25519SeedToTorAddOnionKey(seed32: ByteArray): String {
-        require(seed32.size == 32) { "Expected 32-byte Ed25519 seed" }
-        val sha512 = SHA512Digest()
-        sha512.update(seed32, 0, seed32.size)
-        val expanded = ByteArray(64)
-        sha512.doFinal(expanded, 0)
-        expanded[0] = (expanded[0].toInt() and 0xF8).toByte()
-        expanded[31] = ((expanded[31].toInt() and 0x7F) or 0x40).toByte()
-        val encoded = Base64.getEncoder().encodeToString(expanded)
-        expanded.fill(0)
-        return "ED25519-V3:$encoded"
     }
 
     fun isValidTorV3Address(onionAddress: String): Boolean {

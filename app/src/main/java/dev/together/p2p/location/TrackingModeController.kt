@@ -31,11 +31,12 @@ class TrackingModeController(
     private val stationaryThresholdMs: Long = 5 * 60_000L,
     private val checkInIntervalMs: Long = 7 * 60_000L,
 ) {
+    private val stateLock = Any()
     private var currentMode: TrackingMode = TrackingMode.BALANCED_BACKGROUND
     private var lastMovementUtcMs: Long = initialNowMs
     private var lastCheckInUtcMs: Long = initialNowMs
 
-    fun setMode(mode: TrackingMode, nowUtcMs: Long = System.currentTimeMillis()): TrackingDecision {
+    fun setMode(mode: TrackingMode, nowUtcMs: Long = System.currentTimeMillis()): TrackingDecision = synchronized(stateLock) {
         currentMode = mode
         if (mode != TrackingMode.PAUSED) {
             lastMovementUtcMs = nowUtcMs
@@ -44,19 +45,19 @@ class TrackingModeController(
         return evaluate(nowUtcMs)
     }
 
-    fun onSignificantMotion(nowUtcMs: Long = System.currentTimeMillis()) {
+    fun onSignificantMotion(nowUtcMs: Long = System.currentTimeMillis()) = synchronized(stateLock) {
         lastMovementUtcMs = nowUtcMs
     }
 
-    fun onLocationMovedSignificantly(nowUtcMs: Long = System.currentTimeMillis()) {
+    fun onLocationMovedSignificantly(nowUtcMs: Long = System.currentTimeMillis()) = synchronized(stateLock) {
         lastMovementUtcMs = nowUtcMs
     }
 
-    fun markCheckInCompleted(nowUtcMs: Long = System.currentTimeMillis()) {
+    fun markCheckInCompleted(nowUtcMs: Long = System.currentTimeMillis()) = synchronized(stateLock) {
         lastCheckInUtcMs = nowUtcMs
     }
 
-    fun evaluate(nowUtcMs: Long = System.currentTimeMillis()): TrackingDecision {
+    fun evaluate(nowUtcMs: Long = System.currentTimeMillis()): TrackingDecision = synchronized(stateLock) {
         return when (currentMode) {
             TrackingMode.PAUSED -> TrackingDecision(
                 mode = TrackingMode.PAUSED,

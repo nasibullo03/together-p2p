@@ -102,6 +102,7 @@ private data class SecureVaultState(
     val profile: SelfProfile = SelfProfile(),
     val settings: AppSettings = AppSettings(),
     val dbPassphraseB64: String? = null,
+    val pendingSelfNonceB64: String? = null,
     val nextSeqId: Long = 1L,
 )
 
@@ -164,19 +165,45 @@ class SecurePrefsStore(
         )
     }
 
-    fun savePairConfig(config: PairConfig) {
+    fun savePairConfig(config: PairConfig) = synchronized(lock) {
         writeVault(readVault().copy(pairConfig = config))
     }
 
     fun loadPairConfig(): PairConfig? = readVault().pairConfig
 
-    fun saveProfile(profile: SelfProfile) {
+    fun clearPairConfig() = synchronized(lock) {
+        writeVault(readVault().copy(pairConfig = null))
+    }
+
+    fun getOrCreatePendingSelfNonce(): ByteArray = synchronized(lock) {
+        val v = readVault()
+        v.pendingSelfNonceB64?.let { return Base64.getDecoder().decode(it) }
+        val bytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        writeVault(v.copy(pendingSelfNonceB64 = Base64.getEncoder().encodeToString(bytes)))
+        bytes
+    }
+
+    fun rotatePendingSelfNonce(): ByteArray = synchronized(lock) {
+        val v = readVault()
+        val bytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        writeVault(v.copy(pendingSelfNonceB64 = Base64.getEncoder().encodeToString(bytes)))
+        bytes
+    }
+
+    fun clearPendingSelfNonce() = synchronized(lock) {
+        val v = readVault()
+        if (v.pendingSelfNonceB64 != null) {
+            writeVault(v.copy(pendingSelfNonceB64 = null))
+        }
+    }
+
+    fun saveProfile(profile: SelfProfile) = synchronized(lock) {
         writeVault(readVault().copy(profile = profile))
     }
 
     fun loadProfile(): SelfProfile = readVault().profile
 
-    fun saveSettings(settings: AppSettings) {
+    fun saveSettings(settings: AppSettings) = synchronized(lock) {
         writeVault(readVault().copy(settings = settings))
     }
 
@@ -199,17 +226,31 @@ class SecurePrefsStore(
         return bytes
     }
 
-    suspend fun wipeAll(db: AppDatabase?) {
-        db?.partnerDao()?.clear()
-        db?.outboxDao()?.clear()
+    suspend fun wipeAll(db: AppDatabase?, appContext: Context = context) {
+        runCatching { db?.partnerDao()?.clear() }
+        runCatching { db?.outboxDao()?.clear() }
+        runCatching { db?.close() }
         synchronized(lock) {
+            runCatching { appContext.deleteDatabase(AppDatabase.DB_NAME) }
+            val dbFile = appContext.getDatabasePath(AppDatabase.DB_NAME)
+            listOf(
+                dbFile,
+                File("${dbFile.absolutePath}-wal"),
+                File("${dbFile.absolutePath}-shm"),
+                File("${dbFile.absolutePath}-journal"),
+            ).forEach { runCatching { it.delete() } }
+
             if (vaultFile.exists()) {
                 vaultFile.writeBytes(ByteArray(vaultFile.length().toInt().coerceAtLeast(16)))
                 vaultFile.delete()
             }
-            File(context.filesDir, "self_avatar.webp").delete()
-            File(context.filesDir, "partner_avatar.webp").delete()
-            masterCipher.deleteKey()
+            File(appContext.filesDir, "$fileName.tmp").delete()
+            File(appContext.filesDir, "self_avatar.webp").delete()
+            File(appContext.filesDir, "partner_avatar.webp").delete()
+            File(appContext.filesDir, "hs_v3").deleteRecursively()
+            File(appContext.filesDir, "pt_state").deleteRecursively()
+            runCatching { appContext.getDir("TorService", Context.MODE_PRIVATE).deleteRecursively() }
+            runCatching { masterCipher.deleteKey() }
         }
     }
 }

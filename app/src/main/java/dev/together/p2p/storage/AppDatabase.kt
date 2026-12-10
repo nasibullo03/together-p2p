@@ -16,7 +16,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun outboxDao(): OutboxDao
 
     companion object {
-        private const val DB_NAME = "together_encrypted.db"
+        const val DB_NAME = "together_encrypted.db"
 
         fun createEncrypted(context: Context, passphraseBytes: ByteArray): AppDatabase {
             System.loadLibrary("sqlcipher")

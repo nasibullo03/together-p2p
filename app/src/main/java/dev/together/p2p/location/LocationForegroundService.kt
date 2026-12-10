@@ -13,13 +13,11 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import dev.together.p2p.MainActivity
-import dev.together.p2p.crypto.KeyStoreWrapper
+import dev.together.p2p.TogetherApp
 import dev.together.p2p.protocol.PeerMessage
-import dev.together.p2p.storage.AppDatabase
-import dev.together.p2p.storage.OutboxRepository
 import dev.together.p2p.storage.SecurePrefsStore
 import dev.together.p2p.tor.PeerChannelManager
-import dev.together.p2p.tor.TorTransportManager
+import dev.together.p2p.tor.TorStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,37 +26,30 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class LocationForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var prefsStore: SecurePrefsStore
-    private lateinit var database: AppDatabase
     private lateinit var peerChannelManager: PeerChannelManager
     private lateinit var locationTracker: SystemLocationTracker
     private lateinit var motionDetector: MotionDetector
     private val controller = TrackingModeController()
     private var dutyLoopJob: Job? = null
+    private var startedActive = false
     private var lastSentLocation: Location? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        prefsStore = SecurePrefsStore(this, KeyStoreWrapper())
-        database = AppDatabase.createEncrypted(this, prefsStore.getOrCreateDbPassphrase())
-        val outbox = OutboxRepository(database.outboxDao())
-        val torManager = TorTransportManager(this, scope)
-        peerChannelManager = PeerChannelManager(
-            context = this,
-            scope = scope,
-            prefsStore = prefsStore,
-            outboxRepository = outbox,
-            partnerDao = database.partnerDao(),
-            torManager = torManager,
-        ).apply {
-            onPingNowReceived = {
-                scope.launch {
-                    locationTracker.getBestLastKnownLocation()?.let { publishLocation(it) }
+        val container = TogetherApp.from(this).container
+        prefsStore = container.prefsStore
+        peerChannelManager = container.peerChannelManager
+        peerChannelManager.onPingNowReceived = {
+            locationTracker.requestFreshFix { fresh ->
+                if (fresh != null) {
+                    scope.launch { publishLocation(fresh) }
                 }
             }
         }
@@ -74,36 +65,51 @@ class LocationForegroundService : Service() {
             controller.onSignificantMotion()
             scope.launch {
                 peerChannelManager.wakeFromDutyCycle()
-                locationTracker.getBestLastKnownLocation()?.let { publishLocation(it) }
+                locationTracker.requestFreshFix { fresh ->
+                    if (fresh != null) {
+                        scope.launch { publishLocation(fresh) }
+                    }
+                }
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForegroundLocation()
         when (intent?.action) {
             ACTION_PAUSE -> {
                 handlePause()
                 return START_NOT_STICKY
             }
-            ACTION_LIVE -> applyMode(TrackingMode.LIVE)
+            ACTION_LIVE -> {
+                ensureActiveRuntime()
+                applyMode(TrackingMode.LIVE)
+            }
+            ACTION_BALANCED -> {
+                ensureActiveRuntime()
+                applyMode(TrackingMode.BALANCED_BACKGROUND)
+            }
             else -> {
                 val settings = prefsStore.loadSettings()
-                val mode = when {
-                    settings.isInvisiblePaused -> {
-                        handlePause()
-                        return START_NOT_STICKY
-                    }
-                    settings.liveModeEnabled -> TrackingMode.LIVE
-                    else -> TrackingMode.BALANCED_BACKGROUND
+                if (settings.isInvisiblePaused) {
+                    handlePause()
+                    return START_NOT_STICKY
                 }
-                startForegroundLocation()
-                peerChannelManager.startIfPaired()
-                motionDetector.start()
+                ensureActiveRuntime()
+                val mode = if (settings.liveModeEnabled) TrackingMode.LIVE else TrackingMode.BALANCED_BACKGROUND
                 applyMode(mode)
-                startDutyLoop()
             }
         }
         return START_STICKY
+    }
+
+    private fun ensureActiveRuntime() {
+        if (!startedActive) {
+            startedActive = true
+            peerChannelManager.startIfPaired()
+            motionDetector.start()
+            startDutyLoop()
+        }
     }
 
     private fun startForegroundLocation() {
@@ -130,16 +136,24 @@ class LocationForegroundService : Service() {
             while (isActive) {
                 delay(60_000L)
                 val decision = controller.evaluate()
+                locationTracker.start(decision.locationPollIntervalMs, decision.minDistanceMeters)
                 when (decision.cycleAction) {
                     TorCycleAction.SLEEP -> peerChannelManager.sleepForDutyCycle()
                     TorCycleAction.WAKE_CHECKIN -> {
                         peerChannelManager.wakeFromDutyCycle()
-                        delay(20_000L)
+                        // Wait up to 45s for Tor + peer connect + flush before returning to stationary sleep
+                        var waited = 0L
+                        while (isActive && waited < 45_000L) {
+                            if (peerChannelManager.peerConnected.value) break
+                            delay(1_500L)
+                            waited += 1_500L
+                        }
                         locationTracker.getBestLastKnownLocation()?.let { publishLocation(it) }
+                        delay(4_000L)
                         controller.markCheckInCompleted()
                     }
                     TorCycleAction.STAY_AWAKE -> {
-                        if (peerChannelManager.torManager.status.value == dev.together.p2p.tor.TorStatus.SLEEPING) {
+                        if (peerChannelManager.torManager.status.value == TorStatus.SLEEPING) {
                             peerChannelManager.wakeFromDutyCycle()
                         }
                     }
@@ -170,6 +184,10 @@ class LocationForegroundService : Service() {
     }
 
     private fun handlePause() {
+        dutyLoopJob?.cancel()
+        motionDetector.stop()
+        locationTracker.stop()
+        startedActive = false
         scope.launch {
             val settings = prefsStore.loadSettings()
             prefsStore.saveSettings(settings.copy(isInvisiblePaused = true))
@@ -179,7 +197,10 @@ class LocationForegroundService : Service() {
                 batteryPct = if (settings.shareBatteryLevel) battery.levelPct else null,
                 isCharging = if (settings.shareBatteryLevel) battery.isCharging else false,
             )
-            peerChannelManager.sendOrQueue(paused)
+            withTimeoutOrNull(4_000L) {
+                peerChannelManager.sendOrQueue(paused)
+            }
+            peerChannelManager.sleepForDutyCycle()
             stopSelf()
         }
     }
@@ -188,8 +209,7 @@ class LocationForegroundService : Service() {
         dutyLoopJob?.cancel()
         motionDetector.stop()
         locationTracker.stop()
-        peerChannelManager.stopAll()
-        database.close()
+        peerChannelManager.onPingNowReceived = null
         scope.cancel()
         super.onDestroy()
     }
@@ -237,6 +257,7 @@ class LocationForegroundService : Service() {
         const val ACTION_START = "dev.together.p2p.ACTION_START_LOCATION"
         const val ACTION_PAUSE = "dev.together.p2p.ACTION_PAUSE_LOCATION"
         const val ACTION_LIVE = "dev.together.p2p.ACTION_LIVE_LOCATION"
+        const val ACTION_BALANCED = "dev.together.p2p.ACTION_BALANCED_LOCATION"
 
         fun startIntent(context: Context): Intent =
             Intent(context, LocationForegroundService::class.java).apply { action = ACTION_START }

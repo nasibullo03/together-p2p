@@ -1,8 +1,11 @@
 package dev.together.p2p
 
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -16,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -33,6 +37,7 @@ class MainActivity : FragmentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
     private var unlocked by mutableStateOf(false)
+    private var promptActive = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -41,15 +46,20 @@ class MainActivity : FragmentActivity() {
 
         val lockRequired = viewModel.state.value.settings.appSettings.appLockEnabled
         unlocked = !lockRequired || !canAuthenticateDevice()
-        if (!unlocked) {
-            promptUnlock()
-        }
 
         setContent {
             val uiState by viewModel.state.collectAsStateWithLifecycle()
+            val lockEnabled = uiState.settings.appSettings.appLockEnabled
+            LaunchedEffect(lockEnabled) {
+                if (lockEnabled) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
             TogetherTheme(darkTheme = isSystemInDarkTheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    if (unlocked || !uiState.settings.appSettings.appLockEnabled) {
+                    if (unlocked || !lockEnabled) {
                         AppNavHost(viewModel = viewModel, state = uiState)
                     } else {
                         Column(
@@ -73,6 +83,15 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.onActivityStarted()
+        val lockRequired = viewModel.state.value.settings.appSettings.appLockEnabled
+        if (lockRequired && canAuthenticateDevice() && !unlocked && !promptActive) {
+            promptUnlock()
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         viewModel.handleIncomingPairingUri(intent.dataString)
@@ -83,27 +102,50 @@ class MainActivity : FragmentActivity() {
         viewModel.refreshPermissions()
     }
 
+    override fun onStop() {
+        viewModel.onActivityStopped()
+        if (viewModel.state.value.settings.appSettings.appLockEnabled) {
+            unlocked = false
+        }
+        super.onStop()
+    }
+
     private fun canAuthenticateDevice(): Boolean {
         val manager = BiometricManager.from(this)
-        val authenticators = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        } else {
-            BiometricManager.Authenticators.BIOMETRIC_WEAK
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            return manager.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
         }
-        return manager.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
+        val biometricReady = manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
+            BiometricManager.BIOMETRIC_SUCCESS
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val deviceCredentialReady = km?.isDeviceSecure == true
+        return biometricReady || deviceCredentialReady
     }
 
     private fun promptUnlock() {
+        if (promptActive) return
         if (!canAuthenticateDevice()) {
             unlocked = true
             return
         }
+        promptActive = true
         val prompt = BiometricPrompt(
             this,
             ContextCompat.getMainExecutor(this),
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    promptActive = false
                     unlocked = true
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    promptActive = false
+                }
+
+                override fun onAuthenticationFailed() {
+                    // Keep prompt open until user succeeds or cancels
                 }
             },
         )

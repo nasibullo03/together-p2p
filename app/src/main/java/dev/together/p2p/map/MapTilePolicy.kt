@@ -25,6 +25,7 @@ object MapTilePolicy {
     const val OPENFREEMAP_MAX_CONCURRENT_REQUESTS = 4
 
     const val STYLE_LIBERTY = "https://tiles.openfreemap.org/styles/liberty"
+    const val STYLE_DARK = "https://tiles.openfreemap.org/styles/dark"
     const val STYLE_POSITRON = "https://tiles.openfreemap.org/styles/positron"
 
     private val SATELLITE_RASTER_JSON = """
@@ -54,6 +55,9 @@ object MapTilePolicy {
         return OfflineCheckResult.Allowed
     }
 
+    fun shouldBlockClearnetTiles(tilesOverTor: Boolean, torSocksPort: Int?): Boolean =
+        tilesOverTor && (torSocksPort == null || torSocksPort <= 0)
+
     fun handleTileHttpError(httpCode: Int, tilesOverTor: Boolean): TileFallbackAction {
         if (tilesOverTor && (httpCode == 403 || httpCode == 429)) {
             return TileFallbackAction.ShowTorBlockedBanner(
@@ -66,7 +70,7 @@ object MapTilePolicy {
 
     fun resolveStyleSource(provider: MapProvider, customStyleUrl: String): ResolvedMapStyle = when (provider) {
         MapProvider.MAPLIBRE_OPENFREEMAP_LIGHT -> ResolvedMapStyle.Uri(STYLE_LIBERTY)
-        MapProvider.MAPLIBRE_OPENFREEMAP_DARK -> ResolvedMapStyle.Uri(STYLE_POSITRON)
+        MapProvider.MAPLIBRE_OPENFREEMAP_DARK -> ResolvedMapStyle.Uri(STYLE_DARK)
         MapProvider.MAPLIBRE_SATELLITE -> ResolvedMapStyle.Json(SATELLITE_RASTER_JSON)
         MapProvider.MAPLIBRE_CUSTOM -> {
             val trimmed = customStyleUrl.trim()

@@ -43,6 +43,7 @@ import dev.together.p2p.permissions.PermissionStatus
 fun PermissionsScreen(
     permissions: PermissionStatus,
     onRequestLocationPermission: (() -> Unit) -> Boolean,
+    onRequireDisclosure: () -> Unit,
     onRefreshPermissions: () -> Unit,
     onOpenOemAutostart: () -> Unit,
     onContinue: () -> Unit,
@@ -88,7 +89,7 @@ fun PermissionsScreen(
                 granted = permissions.fineLocation,
                 buttonText = "Выдать доступ к геолокации",
                 onActionClick = {
-                    onRequestLocationPermission {
+                    val allowed = onRequestLocationPermission {
                         locationLauncher.launch(
                             arrayOf(
                                 Manifest.permission.ACCESS_FINE_LOCATION,
@@ -96,6 +97,7 @@ fun PermissionsScreen(
                             )
                         )
                     }
+                    if (!allowed) onRequireDisclosure()
                 },
             )
 
@@ -105,9 +107,12 @@ fun PermissionsScreen(
                 granted = permissions.backgroundLocation,
                 buttonText = "Открыть настройки приложения",
                 onActionClick = {
-                    runCatching {
-                        context.startActivity(OemAutostartNavigator.appDetailsIntent(context.packageName))
+                    val allowed = onRequestLocationPermission {
+                        runCatching {
+                            context.startActivity(OemAutostartNavigator.appDetailsIntent(context.packageName))
+                        }
                     }
+                    if (!allowed) onRequireDisclosure()
                 },
             )
 

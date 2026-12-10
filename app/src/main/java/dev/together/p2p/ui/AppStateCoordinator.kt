@@ -73,6 +73,7 @@ data class AppUiState(
     val sessionCreatedAtMs: Long? = null,
     val pingStatusBanner: String? = null,
     val pendingGoogleMapsConsent: Boolean = false,
+    val pendingOverwriteUri: String? = null,
     val torTileBlockedBanner: TileFallbackAction.ShowTorBlockedBanner? = null,
     val permissions: PermissionStatus = PermissionStatus(false, false, false, false, false, false),
 ) {
@@ -82,13 +83,17 @@ data class AppUiState(
 
 class AppStateCoordinator(
     private val prefsStore: SecurePrefsStore,
-    private val outboxRepository: OutboxRepository,
-    private val partnerDao: PartnerDao,
+    private val outboxProvider: () -> OutboxRepository,
 ) {
+    constructor(
+        prefsStore: SecurePrefsStore,
+        outboxRepository: OutboxRepository,
+        @Suppress("UNUSED_PARAMETER") partnerDao: PartnerDao,
+    ) : this(prefsStore, { outboxRepository })
+
     private val _state = MutableStateFlow(loadInitialState())
     val state: StateFlow<AppUiState> = _state.asStateFlow()
 
-    private var selfNonce: ByteArray = ByteArray(16).also { SecureRandom().nextBytes(it) }
     private var pendingDerivedConfig: PairConfig? = null
 
     private fun loadInitialState(): AppUiState {
@@ -125,6 +130,7 @@ class AppStateCoordinator(
             prefsStore.saveIdentityKeys(it.first, it.second)
         }
         val onion = CryptoEngine.ed25519SeedToTorV3Address(pair.first.ed25519PrivateSeed)
+        val selfNonce = prefsStore.getOrCreatePendingSelfNonce()
         val bundle = PairBundle(
             version = 1,
             identityX25519Pub = pair.first.x25519Public,
@@ -189,6 +195,7 @@ class AppStateCoordinator(
         val bundle = _state.value.importedPartnerBundle ?: return
         if (!_state.value.selfCodeShared) return
         val (selfId, _) = ensureIdentityKeys()
+        val selfNonce = prefsStore.getOrCreatePendingSelfNonce()
         val rootSecret = CryptoEngine.derivePairRootSecret(
             selfX25519Priv = selfId.x25519Private,
             selfX25519Pub = selfId.x25519Public,
@@ -225,6 +232,7 @@ class AppStateCoordinator(
     fun confirmSasMatch() {
         val cfg = (pendingDerivedConfig ?: prefsStore.loadPairConfig())?.copy(sasVerified = true) ?: return
         prefsStore.savePairConfig(cfg)
+        prefsStore.clearPendingSelfNonce()
         pendingDerivedConfig = cfg
         _state.update {
             it.copy(
@@ -232,6 +240,38 @@ class AppStateCoordinator(
                 destination = AppDestination.MAIN_MAP,
             )
         }
+    }
+
+    fun resetPairing() {
+        prefsStore.clearPairConfig()
+        prefsStore.rotatePendingSelfNonce()
+        pendingDerivedConfig = null
+        _state.update {
+            it.copy(
+                pairingStep = PairingStep.MUTUAL_EXCHANGE,
+                importedPartnerBundle = null,
+                selfCodeShared = false,
+                sasDigits = null,
+                sasEmojis = emptyList(),
+                pairingError = null,
+            )
+        }
+        ensureIdentityKeys()
+    }
+
+    fun requestOverwriteWithUri(rawUri: String) {
+        _state.update { it.copy(pendingOverwriteUri = rawUri) }
+    }
+
+    fun confirmOverwritePairing() {
+        val uri = _state.value.pendingOverwriteUri ?: return
+        _state.update { it.copy(pendingOverwriteUri = null, destination = AppDestination.PAIRING) }
+        resetPairing()
+        importPartnerCode(uri)
+    }
+
+    fun dismissOverwritePairing() {
+        _state.update { it.copy(pendingOverwriteUri = null) }
     }
 
     suspend fun onPingPartnerClicked(
@@ -243,7 +283,7 @@ class AppStateCoordinator(
             pulseType = PulseType.PING_NOW,
             timestampUtcMs = System.currentTimeMillis(),
         )
-        outboxRepository.enqueuePulse(pulse)
+        outboxProvider().enqueuePulse(pulse)
         val deliveredImmediately = if (isPeerConnected) sendNow(pulse) else false
         val msg = if (deliveredImmediately) {
             "Запрос отправлен партнёру"
@@ -323,8 +363,11 @@ class AppStateCoordinator(
 
     suspend fun wipeAll(db: AppDatabase?) {
         prefsStore.wipeAll(db)
+        resetAfterWipe()
+    }
+
+    fun resetAfterWipe() {
         pendingDerivedConfig = null
-        selfNonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
         _state.value = AppUiState(destination = AppDestination.WELCOME)
     }
 

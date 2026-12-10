@@ -60,6 +60,24 @@ fun AppNavHost(
         )
     }
 
+    if (state.pendingOverwriteUri != null) {
+        AlertDialog(
+            onDismissRequest = { coordinator.dismissOverwritePairing() },
+            title = { Text("Заменить текущую пару?") },
+            text = { Text("У вас уже настроен партнёр. Сбросить текущую связь и перейти к настройке новой пары по этой ссылке?") },
+            confirmButton = {
+                TextButton(onClick = { coordinator.confirmOverwritePairing() }) {
+                    Text("Заменить пару")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { coordinator.dismissOverwritePairing() }) {
+                    Text("Отмена")
+                }
+            },
+        )
+    }
+
     Crossfade(targetState = state.destination, label = "AppNav") { dest ->
         when (dest) {
             AppDestination.WELCOME -> WelcomeScreen(
@@ -76,9 +94,10 @@ fun AppNavHost(
                 onRequestLocationPermission = { launch ->
                     coordinator.requestLocationPermissionIfAllowed(launch)
                 },
+                onRequireDisclosure = { coordinator.navigate(AppDestination.DISCLOSURE) },
                 onRefreshPermissions = { viewModel.refreshPermissions() },
                 onOpenOemAutostart = {
-                    coordinator.updateAppSettings { it.copy(autostartEnabled = true) }
+                    viewModel.updateSettingsAndApply { it.copy(autostartEnabled = true) }
                     viewModel.openOemBatteryAndAutostart(context)
                 },
                 onContinue = {
@@ -119,13 +138,14 @@ fun AppNavHost(
                     coordinator.confirmSasMatch()
                     viewModel.startPeerAndTrackingIfReady()
                 },
+                onResetPairing = { viewModel.resetPairingAndRestartTor() },
             )
 
             AppDestination.MAIN_MAP -> MainMapScreen(
                 state = state,
                 onSelectMapProvider = { provider -> coordinator.onRequestMapProvider(provider) },
                 onToggleTilesOverTor = { enabled ->
-                    coordinator.updateAppSettings { it.copy(tilesOverTor = enabled) }
+                    viewModel.updateSettingsAndApply { it.copy(tilesOverTor = enabled) }
                 },
                 onRotateTorExit = { viewModel.rotateTorExitForMaps() },
                 onDismissTorBlockedBanner = { coordinator.updateTorTileBlockedBanner(null) },
@@ -142,7 +162,7 @@ fun AppNavHost(
                 state = state,
                 onBack = { coordinator.navigate(AppDestination.MAIN_MAP) },
                 onSelectMapProvider = { provider -> coordinator.onRequestMapProvider(provider) },
-                onUpdateSettings = { transform -> coordinator.updateAppSettings(transform) },
+                onUpdateSettings = { transform -> viewModel.updateSettingsAndApply(transform) },
                 onNavigate = { target -> coordinator.navigate(target) },
                 onWipeAllData = { viewModel.wipeAllData() },
             )

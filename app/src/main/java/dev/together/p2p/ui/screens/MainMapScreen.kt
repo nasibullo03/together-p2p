@@ -49,11 +49,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -415,6 +418,13 @@ private fun PartnerBottomPanel(
             }
 
             val partner = state.partnerState
+            var nowTickMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+            LaunchedEffect(partner?.lastSeenUtcMs) {
+                while (true) {
+                    nowTickMs = System.currentTimeMillis()
+                    delay(15_000L)
+                }
+            }
             val avatarBitmap = remember(partner?.avatarPath, partner?.avatarSha256) {
                 partner?.avatarPath?.let { path ->
                     val f = File(path)
@@ -472,7 +482,7 @@ private fun PartnerBottomPanel(
                         append(distanceText)
                         if (partner != null) {
                             append(" • ")
-                            append(DistanceFormatter.formatRelativeAge(partner.lastSeenUtcMs))
+                            append(DistanceFormatter.formatRelativeAge(partner.lastSeenUtcMs, nowTickMs))
                             if (partner.isPaused) append(" • Невидимка")
                         }
                     }
@@ -547,7 +557,7 @@ private fun SessionKeyDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Каждое соединение использует одноразовый эфемерный ключ прямой секретности (Noise_IK) и взаимную авторизацию Tor v3 Client Auth.",
+                    text = "Каждое соединение использует одноразовый эфемерный ключ прямой секретности (X25519 + ChaCha20-Poly1305) и взаимную авторизацию Tor v3 Client Auth.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(

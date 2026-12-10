@@ -5,6 +5,8 @@ import dev.together.p2p.crypto.CryptoEngine
 import dev.together.p2p.protocol.FrameCodec
 import dev.together.p2p.protocol.NoiseSession
 import dev.together.p2p.protocol.PeerMessage
+import dev.together.p2p.protocol.PulseType
+import dev.together.p2p.storage.AvatarProcessor
 import dev.together.p2p.storage.OutboxRepository
 import dev.together.p2p.storage.PartnerDao
 import dev.together.p2p.storage.PartnerStateEntity
@@ -12,6 +14,7 @@ import dev.together.p2p.storage.SecurePrefsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,17 +35,36 @@ class PeerChannelManager(
     private val context: Context,
     private val scope: CoroutineScope,
     private val prefsStore: SecurePrefsStore,
-    private val outboxRepository: OutboxRepository,
-    private val partnerDao: PartnerDao,
+    private val outboxProvider: () -> OutboxRepository,
+    private val partnerDaoProvider: () -> PartnerDao,
     val torManager: TorTransportManager,
 ) {
+    constructor(
+        context: Context,
+        scope: CoroutineScope,
+        prefsStore: SecurePrefsStore,
+        outboxRepository: OutboxRepository,
+        partnerDao: PartnerDao,
+        torManager: TorTransportManager,
+    ) : this(
+        context = context,
+        scope = scope,
+        prefsStore = prefsStore,
+        outboxProvider = { outboxRepository },
+        partnerDaoProvider = { partnerDao },
+        torManager = torManager,
+    )
+
     private val sessionMutex = Mutex()
+    private val writeMutex = Mutex()
     private var activeSocket: Socket? = null
     private var activeSession: NoiseSession? = null
     private var activeOutput: OutputStream? = null
+    private var collectorsJob: Job? = null
     private var inboundJob: Job? = null
     private var outboundDialJob: Job? = null
     private var networkObserver: NetworkChangeObserver? = null
+    @Volatile private var dutySleeping = false
 
     private val _sessionFingerprint = MutableStateFlow<String?>(null)
     val sessionFingerprint: StateFlow<String?> = _sessionFingerprint.asStateFlow()
@@ -64,10 +86,14 @@ class PeerChannelManager(
         val (id, ca) = prefsStore.loadIdentityKeys() ?: return
         val pair = prefsStore.loadPairConfig() ?: return
         val settings = prefsStore.loadSettings()
+        dutySleeping = false
 
         networkObserver = (networkObserver ?: NetworkChangeObserver(context, scope) {
+            closeDeadSessionForNetworkSwitch()
             torManager.onNetworkChanged()
-            scheduleOutboundDial()
+            if (!dutySleeping) {
+                scheduleOutboundDial()
+            }
         }).also { it.start() }
 
         torManager.start(
@@ -79,16 +105,27 @@ class PeerChannelManager(
             customBridges = settings.customBridgeLines.lines(),
         )
 
-        scope.launch(Dispatchers.IO) {
+        collectorsJob?.cancel()
+        val parent = SupervisorJob(scope.coroutineContext[Job])
+        collectorsJob = parent
+        val collectorScope = CoroutineScope(scope.coroutineContext + parent)
+
+        collectorScope.launch(Dispatchers.IO) {
             torManager.incomingSockets.collect { sock ->
-                handleIncomingSocket(sock)
+                if (!dutySleeping) {
+                    handleIncomingSocket(sock)
+                } else {
+                    runCatching { sock.close() }
+                }
             }
         }
-        scope.launch(Dispatchers.IO) {
+        collectorScope.launch(Dispatchers.IO) {
             torManager.status.collect { st ->
-                if (st == TorStatus.CONNECTED_DIRECT ||
-                    st == TorStatus.CONNECTED_SNOWFLAKE ||
-                    st == TorStatus.CONNECTED_OBFS4
+                if (!dutySleeping && (
+                        st == TorStatus.CONNECTED_DIRECT ||
+                            st == TorStatus.CONNECTED_SNOWFLAKE ||
+                            st == TorStatus.CONNECTED_OBFS4
+                        )
                 ) {
                     scheduleOutboundDial()
                 }
@@ -97,48 +134,53 @@ class PeerChannelManager(
     }
 
     fun stopAll() {
+        dutySleeping = false
+        collectorsJob?.cancel()
+        collectorsJob = null
         outboundDialJob?.cancel()
         inboundJob?.cancel()
         networkObserver?.stop()
-        runCatching { activeSession?.close() }
-        runCatching { activeSocket?.close() }
-        activeSession = null
-        activeSocket = null
-        activeOutput = null
+        closeActiveSessionObjects()
         _peerConnected.value = false
         _sessionFingerprint.value = null
+        _sessionCreatedAtMs.value = null
         torManager.stop()
     }
 
     suspend fun sleepForDutyCycle() {
+        dutySleeping = true
         outboundDialJob?.cancel()
-        runCatching { activeSession?.close() }
-        runCatching { activeSocket?.close() }
-        activeSession = null
-        activeSocket = null
-        activeOutput = null
+        inboundJob?.cancel()
+        sessionMutex.withLock {
+            closeActiveSessionObjects()
+        }
         _peerConnected.value = false
         torManager.sleepNetwork()
     }
 
     suspend fun wakeFromDutyCycle() {
+        dutySleeping = false
         torManager.wakeNetwork()
     }
 
     suspend fun sendOrQueue(message: PeerMessage): Boolean {
+        val outbox = outboxProvider()
         when (message) {
-            is PeerMessage.LocationPacket -> outboxRepository.enqueueLatestLocation(message)
-            is PeerMessage.PulsePacket -> outboxRepository.enqueuePulse(message)
-            is PeerMessage.ProfilePacket -> outboxRepository.enqueueProfile(message)
+            is PeerMessage.LocationPacket -> outbox.enqueueLatestLocation(message)
+            is PeerMessage.PulsePacket -> outbox.enqueuePulse(message)
+            is PeerMessage.ProfilePacket -> outbox.enqueueProfile(message)
             else -> Unit
         }
         return flushOutboxNow()
     }
 
-    suspend fun flushOutboxNow(): Boolean = sessionMutex.withLock {
-        val session = activeSession ?: return@withLock false
-        val out = activeOutput ?: return@withLock false
-        val sent = OutboxFlusher.flushPending(outboxRepository) { msg ->
+    suspend fun flushOutboxNow(): Boolean = writeMutex.withLock {
+        val (session, out) = sessionMutex.withLock {
+            activeSession to activeOutput
+        }
+        if (session == null || out == null) return@withLock false
+        val outbox = outboxProvider()
+        val sent = OutboxFlusher.flushPending(outbox) { msg ->
             runCatching {
                 val frame = session.encryptMessage(msg)
                 FrameCodec.writeFrame(out, frame)
@@ -148,27 +190,63 @@ class PeerChannelManager(
         sent > 0
     }
 
+    internal suspend fun attachTestSession(socket: Socket, session: NoiseSession) {
+        dutySleeping = false
+        sessionMutex.withLock {
+            activeSocket = socket
+            activeSession = session
+            activeOutput = socket.getOutputStream()
+            _sessionFingerprint.value = session.keyFingerprint()
+            _sessionCreatedAtMs.value = System.currentTimeMillis()
+            _peerConnected.value = true
+        }
+        startReadLoop(socket.getInputStream(), socket.getOutputStream(), session)
+    }
+
+    private fun closeActiveSessionObjects() {
+        runCatching { activeSession?.close() }
+        runCatching { activeSocket?.close() }
+        activeSession = null
+        activeSocket = null
+        activeOutput = null
+    }
+
+    private suspend fun closeDeadSessionForNetworkSwitch() {
+        sessionMutex.withLock {
+            closeActiveSessionObjects()
+            _peerConnected.value = false
+        }
+    }
+
     private fun scheduleOutboundDial() {
+        if (dutySleeping) return
         if (outboundDialJob?.isActive == true) return
         outboundDialJob = scope.launch(Dispatchers.IO) {
+            torManager.ensureEpochUpToDate()
             val (id, _) = prefsStore.loadIdentityKeys() ?: return@launch
             val pair = prefsStore.loadPairConfig() ?: return@launch
             val settings = prefsStore.loadSettings()
             val plan = HiddenServicePlanner.plan(id, pair, settings.onionRotationEnabled)
+            val targets = (plan.partnerAddresses + pair.partnerOnionAddress).distinct()
 
-            for (addr in plan.partnerAddresses) {
+            for (addr in targets) {
+                if (dutySleeping) return@launch
                 val socket = runCatching { torManager.dialPartner(addr) }.getOrNull() ?: continue
                 val eph = CryptoEngine.generateEphemeralSessionKey()
-                val session = runCatching {
-                    NoiseSession.performInitiatorHandshake(
-                        input = socket.getInputStream(),
-                        output = socket.getOutputStream(),
-                        selfIdentity = id,
-                        partnerIdentityX25519Pub = pair.partnerIdentityX25519Pub,
-                        pairRootSecret = pair.pairRootSecret,
-                        ephemeralKey = eph,
-                    )
-                }.getOrNull()
+                val session = try {
+                    runCatching {
+                        NoiseSession.performInitiatorHandshake(
+                            input = socket.getInputStream(),
+                            output = socket.getOutputStream(),
+                            selfIdentity = id,
+                            partnerIdentityX25519Pub = pair.partnerIdentityX25519Pub,
+                            pairRootSecret = pair.pairRootSecret,
+                            ephemeralKey = eph,
+                        )
+                    }.getOrNull()
+                } finally {
+                    eph.zeroize()
+                }
                 if (session != null) {
                     val selfPrimary = ConnectionArbiter.shouldInitiatePrimary(
                         id.x25519Public,
@@ -185,24 +263,29 @@ class PeerChannelManager(
 
     private suspend fun handleIncomingSocket(socket: Socket) {
         val (id, _) = prefsStore.loadIdentityKeys() ?: run {
-            socket.close()
+            runCatching { socket.close() }
             return
         }
         val pair = prefsStore.loadPairConfig() ?: run {
-            socket.close()
+            runCatching { socket.close() }
             return
         }
         val eph = CryptoEngine.generateEphemeralSessionKey()
-        val session = runCatching {
-            NoiseSession.performResponderHandshake(
-                input = socket.getInputStream(),
-                output = socket.getOutputStream(),
-                selfIdentity = id,
-                partnerIdentityX25519Pub = pair.partnerIdentityX25519Pub,
-                pairRootSecret = pair.pairRootSecret,
-                ephemeralKey = eph,
-            )
-        }.getOrNull() ?: run {
+        val session = try {
+            runCatching {
+                NoiseSession.performResponderHandshake(
+                    input = socket.getInputStream(),
+                    output = socket.getOutputStream(),
+                    selfIdentity = id,
+                    partnerIdentityX25519Pub = pair.partnerIdentityX25519Pub,
+                    pairRootSecret = pair.pairRootSecret,
+                    ephemeralKey = eph,
+                )
+            }.getOrNull()
+        } finally {
+            eph.zeroize()
+        }
+        if (session == null) {
             runCatching { socket.close() }
             return
         }
@@ -240,8 +323,7 @@ class PeerChannelManager(
                 val replaceWithNew = (isOutbound && action == ArbitrationAction.KEEP_OUTBOUND_CLOSE_INBOUND) ||
                     (!isOutbound && action == ArbitrationAction.KEEP_INBOUND_CLOSE_OUTBOUND)
                 if (replaceWithNew) {
-                    runCatching { activeSession?.close() }
-                    runCatching { activeSocket?.close() }
+                    closeActiveSessionObjects()
                     activeSocket = socket
                     activeSession = session
                     activeOutput = socket.getOutputStream()
@@ -282,8 +364,12 @@ class PeerChannelManager(
                         _peerConnected.value = false
                     }
                 }
-                delay(2_000L)
-                scheduleOutboundDial()
+                if (!dutySleeping && isActive) {
+                    delay(2_000L)
+                    if (!dutySleeping) {
+                        scheduleOutboundDial()
+                    }
+                }
             }
         }
     }
@@ -294,8 +380,10 @@ class PeerChannelManager(
         session: NoiseSession,
     ) {
         _incomingMessages.tryEmit(msg)
+        val outbox = outboxProvider()
+        val partnerDao = partnerDaoProvider()
         when (msg) {
-            is PeerMessage.AckPacket -> outboxRepository.markAcked(msg.ackSeqId)
+            is PeerMessage.AckPacket -> outbox.markAcked(msg.ackSeqId)
             is PeerMessage.LocationPacket -> {
                 val prev = partnerDao.getPartnerState()
                 partnerDao.upsert(
@@ -317,26 +405,43 @@ class PeerChannelManager(
             is PeerMessage.ProfilePacket -> {
                 val prev = partnerDao.getPartnerState()
                 var savedAvatarPath = prev?.avatarPath
-                if (msg.avatarSha256 != null && msg.avatarChunk.isNotEmpty()) {
-                    val bucket = avatarChunks.getOrPut(msg.avatarSha256) { mutableMapOf() }
+                var verifiedSha = prev?.avatarSha256
+                val sha = msg.avatarSha256
+                if (sha != null && msg.avatarChunk.isNotEmpty() &&
+                    msg.totalChunks in 1..32 &&
+                    msg.chunkIndex in 0 until msg.totalChunks &&
+                    msg.avatarChunk.size <= 32_768
+                ) {
+                    if (avatarChunks.size > 4 && !avatarChunks.containsKey(sha)) {
+                        avatarChunks.clear()
+                    }
+                    val bucket = avatarChunks.getOrPut(sha) { mutableMapOf() }
                     bucket[msg.chunkIndex] = msg.avatarChunk
                     if (bucket.size == msg.totalChunks) {
-                        val combined = ByteArray(bucket.values.sumOf { it.size })
-                        var offset = 0
-                        for (i in 0 until msg.totalChunks) {
-                            val chunk = bucket[i] ?: ByteArray(0)
-                            System.arraycopy(chunk, 0, combined, offset, chunk.size)
-                            offset += chunk.size
+                        val totalBytes = bucket.values.sumOf { it.size }
+                        if (totalBytes in 1..262_144) {
+                            val combined = ByteArray(totalBytes)
+                            var offset = 0
+                            for (i in 0 until msg.totalChunks) {
+                                val chunk = bucket[i] ?: ByteArray(0)
+                                System.arraycopy(chunk, 0, combined, offset, chunk.size)
+                                offset += chunk.size
+                            }
+                            if (AvatarProcessor.verifySha256(combined, sha) &&
+                                AvatarProcessor.isDecodableImage(combined)
+                            ) {
+                                val file = File(context.filesDir, "partner_avatar.webp")
+                                file.writeBytes(combined)
+                                savedAvatarPath = file.absolutePath
+                                verifiedSha = sha
+                            }
                         }
-                        val file = File(context.filesDir, "partner_avatar.webp")
-                        file.writeBytes(combined)
-                        savedAvatarPath = file.absolutePath
-                        avatarChunks.remove(msg.avatarSha256)
+                        avatarChunks.remove(sha)
                     }
                 }
                 partnerDao.upsert(
                     PartnerStateEntity(
-                        displayName = msg.displayName,
+                        displayName = msg.displayName.take(32),
                         lat = prev?.lat,
                         lng = prev?.lng,
                         accuracyMeters = prev?.accuracyMeters,
@@ -344,14 +449,14 @@ class PeerChannelManager(
                         isCharging = prev?.isCharging ?: false,
                         isPaused = prev?.isPaused ?: false,
                         lastSeenUtcMs = prev?.lastSeenUtcMs ?: System.currentTimeMillis(),
-                        avatarSha256 = msg.avatarSha256 ?: prev?.avatarSha256,
+                        avatarSha256 = verifiedSha,
                         avatarPath = savedAvatarPath,
                     )
                 )
                 sendAck(output, session, msg.seqId)
             }
             is PeerMessage.PulsePacket -> {
-                if (msg.pulseType == dev.together.p2p.protocol.PulseType.PING_NOW) {
+                if (msg.pulseType == PulseType.PING_NOW) {
                     onPingNowReceived?.invoke()
                 }
                 sendAck(output, session, msg.seqId)
@@ -360,10 +465,12 @@ class PeerChannelManager(
         }
     }
 
-    private fun sendAck(output: OutputStream, session: NoiseSession, seqId: Long) {
-        runCatching {
-            val frame = session.encryptMessage(PeerMessage.AckPacket(seqId))
-            FrameCodec.writeFrame(output, frame)
+    private suspend fun sendAck(output: OutputStream, session: NoiseSession, seqId: Long) {
+        writeMutex.withLock {
+            runCatching {
+                val frame = session.encryptMessage(PeerMessage.AckPacket(seqId))
+                FrameCodec.writeFrame(output, frame)
+            }
         }
     }
 }

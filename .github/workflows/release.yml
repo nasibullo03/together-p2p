@@ -36,7 +36,11 @@ jobs:
           TOGETHER_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest :app:assembleGithubRelease :app:assemblePlayRelease
+          for attempt in 1 2 3; do
+            ./gradlew :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest :app:assembleGithubRelease :app:assemblePlayRelease --no-configuration-cache && break
+            echo "Attempt $attempt failed (e.g. transient Maven 429); retrying in 15s..."
+            sleep 15
+          done
 
       - name: Prepare artifacts, checksums, and verify signatures
         run: |

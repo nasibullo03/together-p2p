@@ -49,5 +49,10 @@
             </intent-filter>
         </activity>
 
+        <service
+            android:name=".location.LocationForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+
     </application>
 </manifest>

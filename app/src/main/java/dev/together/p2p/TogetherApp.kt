@@ -12,6 +12,7 @@ import dev.together.p2p.storage.SecurePrefsStore
 import dev.together.p2p.tor.PeerChannelManager
 import dev.together.p2p.tor.TorStatus
 import dev.together.p2p.tor.TorTransportManager
+import dev.together.p2p.updater.GitHubSelfUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -61,6 +62,7 @@ class AppContainer internal constructor(
     }
 
     val torManager = TorTransportManager(application, appScope)
+    val updater = GitHubSelfUpdater(application)
 
     val peerChannelManager = PeerChannelManager(
         context = application,

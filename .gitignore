@@ -11,4 +11,11 @@
 .superpowers/
 *.jks
 *.keystore
+*.p12
+*.pem
+*.key
+.env*
+*.apk
+*.aab
+dist/
 keystore.properties

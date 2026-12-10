@@ -1,8 +1,10 @@
 package dev.together.p2p
 
+import android.app.ActivityManager
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
@@ -42,6 +44,7 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        applyTaskDescription()
         viewModel.handleIncomingPairingUri(intent?.dataString)
 
         val lockRequired = viewModel.state.value.settings.appSettings.appLockEnabled
@@ -108,6 +111,26 @@ class MainActivity : FragmentActivity() {
             unlocked = false
         }
         super.onStop()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyTaskDescription() {
+        runCatching {
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                ActivityManager.TaskDescription.Builder()
+                    .setLabel(getString(R.string.app_name))
+            } else {
+                ActivityManager.TaskDescription.Builder()
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                builder.setIcon(R.mipmap.ic_launcher)
+            } else {
+                val bmp = BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher)
+                setTaskDescription(ActivityManager.TaskDescription(getString(R.string.app_name), bmp))
+                return
+            }
+            setTaskDescription(builder.build())
+        }
     }
 
     private fun canAuthenticateDevice(): Boolean {

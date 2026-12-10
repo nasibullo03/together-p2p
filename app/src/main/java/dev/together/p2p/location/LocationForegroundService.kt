@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import dev.together.p2p.MainActivity
+import dev.together.p2p.R
 import dev.together.p2p.TogetherApp
 import dev.together.p2p.protocol.PeerMessage
 import dev.together.p2p.storage.SecurePrefsStore
@@ -232,7 +233,7 @@ class LocationForegroundService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Together P2P")
             .setContentText("Передача геолокации партнёру активна · Tor E2EE")
-            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+            .setSmallIcon(R.drawable.ic_notification)
             .setOngoing(true)
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_media_pause, "Пауза", pauseIntent)

@@ -83,6 +83,7 @@ data class AppSettings(
     val isInvisiblePaused: Boolean = false,
     val autostartEnabled: Boolean = false,
     val appLockEnabled: Boolean = false,
+    val autoCheckUpdates: Boolean = true,
 )
 
 @Serializable

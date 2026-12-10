@@ -7,6 +7,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
+import dev.together.p2p.BuildConfig
 import dev.together.p2p.ui.AppDestination
 import dev.together.p2p.ui.AppStrings
 import dev.together.p2p.ui.AppUiState
@@ -19,6 +20,7 @@ import dev.together.p2p.ui.screens.PermissionsScreen
 import dev.together.p2p.ui.screens.ProfileScreen
 import dev.together.p2p.ui.screens.SettingsScreen
 import dev.together.p2p.ui.screens.WelcomeScreen
+import dev.together.p2p.updater.UpdateState
 
 @Composable
 fun AppNavHost(
@@ -76,6 +78,63 @@ fun AppNavHost(
                 }
             },
         )
+    }
+
+    if (BuildConfig.ENABLE_SELF_UPDATE) {
+        when (val up = state.updateState) {
+            is UpdateState.Available -> AlertDialog(
+                onDismissRequest = { viewModel.dismissUpdatePrompt() },
+                title = { Text("Доступно обновление ${up.release.tagName}") },
+                text = {
+                    Text(
+                        up.release.notes.take(400).ifBlank {
+                            "Вышел новый релиз Together P2P на GitHub. Подпись и хэш APK будут проверены перед установкой."
+                        }
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { viewModel.downloadUpdate(up.release) }) {
+                        Text("Обновить")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { viewModel.dismissUpdatePrompt() }) {
+                        Text("Позже")
+                    }
+                },
+            )
+            is UpdateState.ReadyToInstall -> AlertDialog(
+                onDismissRequest = { viewModel.dismissUpdatePrompt() },
+                title = { Text("Обновление ${up.release.tagName} готово") },
+                text = { Text("Цифровая подпись и SHA-256 проверены. Установить обновление сейчас?") },
+                confirmButton = {
+                    TextButton(onClick = { viewModel.installReadyUpdate(context) }) {
+                        Text("Установить")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { viewModel.dismissUpdatePrompt() }) {
+                        Text("Позже")
+                    }
+                },
+            )
+            is UpdateState.NeedsInstallPermission -> AlertDialog(
+                onDismissRequest = { viewModel.dismissUpdatePrompt() },
+                title = { Text("Разрешение на установку") },
+                text = { Text("Чтобы Together P2P мог устанавливать обновления с GitHub, разрешите установку из этого источника в настройках Android.") },
+                confirmButton = {
+                    TextButton(onClick = { viewModel.openInstallPermissionSettings(context) }) {
+                        Text("Открыть настройки")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { viewModel.dismissUpdatePrompt() }) {
+                        Text("Позже")
+                    }
+                },
+            )
+            else -> Unit
+        }
     }
 
     Crossfade(targetState = state.destination, label = "AppNav") { dest ->
@@ -164,6 +223,10 @@ fun AppNavHost(
                 onSelectMapProvider = { provider -> coordinator.onRequestMapProvider(provider) },
                 onUpdateSettings = { transform -> viewModel.updateSettingsAndApply(transform) },
                 onNavigate = { target -> coordinator.navigate(target) },
+                onCheckUpdates = { viewModel.checkForUpdatesNow() },
+                onDownloadUpdate = { rel -> viewModel.downloadUpdate(rel) },
+                onInstallReadyUpdate = { viewModel.installReadyUpdate(context) },
+                onOpenInstallSettings = { viewModel.openInstallPermissionSettings(context) },
                 onWipeAllData = { viewModel.wipeAllData() },
             )
         }

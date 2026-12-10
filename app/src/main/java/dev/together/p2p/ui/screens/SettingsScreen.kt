@@ -14,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -40,12 +41,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import dev.together.p2p.BuildConfig
 import dev.together.p2p.map.GoogleMapsOption
 import dev.together.p2p.map.MapProvider
 import dev.together.p2p.storage.AppSettings
 import dev.together.p2p.storage.StoredBridgeMode
 import dev.together.p2p.ui.AppDestination
 import dev.together.p2p.ui.AppUiState
+import dev.together.p2p.updater.GitHubReleaseInfo
+import dev.together.p2p.updater.UpdateState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -55,6 +59,10 @@ fun SettingsScreen(
     onSelectMapProvider: (MapProvider) -> Unit,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onNavigate: (AppDestination) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onDownloadUpdate: (GitHubReleaseInfo) -> Unit,
+    onInstallReadyUpdate: () -> Unit,
+    onOpenInstallSettings: () -> Unit,
     onWipeAllData: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -262,6 +270,74 @@ fun SettingsScreen(
                     onCheckedChange = { enabled ->
                         onUpdateSettings { it.copy(appLockEnabled = enabled) }
                     },
+                )
+            }
+
+            if (BuildConfig.ENABLE_SELF_UPDATE) {
+                SectionCard(title = "Автообновление (GitHub Releases)") {
+                    Text(
+                        text = "Установлена версия: ${BuildConfig.VERSION_NAME}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    SwitchRow(
+                        title = "Автопроверка обновлений при запуске",
+                        subtitle = "Проверяет релизы в github.com/${BuildConfig.GITHUB_REPO} и проверяет подпись APK",
+                        checked = state.settings.appSettings.autoCheckUpdates,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings { it.copy(autoCheckUpdates = enabled) }
+                        },
+                    )
+                    OutlinedButton(
+                        onClick = onCheckUpdates,
+                        enabled = state.updateState !is UpdateState.Checking &&
+                            state.updateState !is UpdateState.Downloading,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            if (state.updateState is UpdateState.Checking) "Проверка релизов…"
+                            else "Проверить обновления сейчас"
+                        )
+                    }
+                    when (val up = state.updateState) {
+                        is UpdateState.UpToDate -> Text(
+                            text = "Установлена актуальная версия (${up.currentVersion})",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        is UpdateState.Available -> Button(
+                            onClick = { onDownloadUpdate(up.release) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Скачать и установить ${up.release.tagName}")
+                        }
+                        is UpdateState.Downloading -> Text(
+                            text = "Загрузка ${up.release.tagName}: ${up.progressPct}%",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        is UpdateState.ReadyToInstall -> Button(
+                            onClick = onInstallReadyUpdate,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Установить ${up.release.tagName} (подпись проверена)")
+                        }
+                        is UpdateState.NeedsInstallPermission -> Button(
+                            onClick = onOpenInstallSettings,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Разрешить установку обновлений")
+                        }
+                        is UpdateState.Error -> Text(
+                            text = up.message,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        else -> Unit
+                    }
+                }
+            } else {
+                Text(
+                    text = "Together P2P · версия ${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
 

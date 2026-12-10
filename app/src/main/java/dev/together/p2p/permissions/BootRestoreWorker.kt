@@ -10,6 +10,7 @@ import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import dev.together.p2p.MainActivity
+import dev.together.p2p.R
 import dev.together.p2p.TogetherApp
 import dev.together.p2p.location.LocationForegroundService
 
@@ -88,7 +89,7 @@ class BootRestoreWorker(
             PendingIntent.FLAG_IMMUTABLE,
         )
         val notif = NotificationCompat.Builder(context, RESUME_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Together P2P")
             .setContentText("Нажмите, чтобы возобновить передачу геопозиции после перезагрузки")
             .setAutoCancel(true)

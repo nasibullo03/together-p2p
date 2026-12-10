@@ -41,6 +41,7 @@ class ManifestSecurityTest {
 
         val forbidden = listOf(
             "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+            "android.permission.REQUEST_INSTALL_PACKAGES",
             "android.permission.READ_MEDIA_IMAGES",
             "com.google.android.gms.permission.AD_ID",
             "android.permission.ACCESS_ADSERVICES_AD_ID",

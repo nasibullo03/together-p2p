@@ -7,6 +7,7 @@ import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.together.p2p.BuildConfig
 import dev.together.p2p.TogetherApp
 import dev.together.p2p.location.LocationForegroundService
 import dev.together.p2p.location.SystemLocationTracker
@@ -15,6 +16,8 @@ import dev.together.p2p.permissions.PermissionStateChecker
 import dev.together.p2p.protocol.PeerMessage
 import dev.together.p2p.storage.AppSettings
 import dev.together.p2p.storage.AvatarProcessor
+import dev.together.p2p.updater.GitHubReleaseInfo
+import dev.together.p2p.updater.UpdateState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -28,6 +31,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val prefsStore = container.prefsStore
     private val torManager = container.torManager
     private val channelManager = container.peerChannelManager
+    private val updater = container.updater
 
     private val locationTracker = SystemLocationTracker(application) { loc ->
         coordinator.updateSelfLocation(loc.latitude, loc.longitude, if (loc.hasAccuracy()) loc.accuracy else 20f)
@@ -61,9 +65,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (prefsStore.loadPairConfig()?.sasVerified == true) {
             startPeerAndTrackingIfReady()
         }
+
+        if (BuildConfig.ENABLE_SELF_UPDATE) {
+            viewModelScope.launch {
+                updater.state.collect { st ->
+                    coordinator.updateUpdaterState(st)
+                }
+            }
+            if (prefsStore.loadSettings().autoCheckUpdates) {
+                viewModelScope.launch {
+                    updater.checkForUpdates(silentIfUpToDate = true)
+                }
+            }
+        }
+    }
+
+    fun checkForUpdatesNow() {
+        viewModelScope.launch {
+            updater.checkForUpdates(silentIfUpToDate = false)
+        }
+    }
+
+    fun downloadUpdate(release: GitHubReleaseInfo) {
+        viewModelScope.launch {
+            updater.downloadAndVerify(release)
+        }
+    }
+
+    fun installReadyUpdate(context: Context) {
+        val current = updater.state.value
+        if (current is UpdateState.ReadyToInstall) {
+            updater.installApk(context, current.apkFile)
+        } else if (current is UpdateState.NeedsInstallPermission) {
+            updater.openInstallPermissionSettings(context)
+        }
+    }
+
+    fun openInstallPermissionSettings(context: Context) {
+        updater.openInstallPermissionSettings(context)
+    }
+
+    fun dismissUpdatePrompt() {
+        updater.dismissPrompt()
     }
 
     fun refreshPermissions() {
+        updater.refreshInstallPermissionIfReady()
         val status = PermissionStateChecker.check(getApplication())
         coordinator.updatePermissions(status)
         if (status.fineLocation || status.coarseLocation) {

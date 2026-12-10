@@ -21,6 +21,7 @@ import dev.together.p2p.storage.SecurePrefsStore
 import dev.together.p2p.storage.SelfProfile
 import dev.together.p2p.storage.StoredMapProvider
 import dev.together.p2p.tor.TorStatus
+import dev.together.p2p.updater.UpdateState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -76,6 +77,7 @@ data class AppUiState(
     val pendingOverwriteUri: String? = null,
     val torTileBlockedBanner: TileFallbackAction.ShowTorBlockedBanner? = null,
     val permissions: PermissionStatus = PermissionStatus(false, false, false, false, false, false),
+    val updateState: UpdateState = UpdateState.Idle,
 ) {
     val canFinalizeMutualExchange: Boolean
         get() = importedPartnerBundle != null && selfCodeShared
@@ -359,6 +361,10 @@ class AppStateCoordinator(
                 sessionCreatedAtMs = createdAtMs,
             )
         }
+    }
+
+    fun updateUpdaterState(updateState: UpdateState) {
+        _state.update { it.copy(updateState = updateState) }
     }
 
     suspend fun wipeAll(db: AppDatabase?) {

@@ -1,0 +1,39 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Encrypted P2P route arc connecting Partner A and Partner B -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M37,65 C43,78 65,78 71,65"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.8" />
+
+    <!-- Left pin (Self - Sapphire Blue) -->
+    <path
+        android:fillColor="#FF38BDF8"
+        android:pathData="M39,30 C30.7,30 24,36.7 24,45 C24,56.5 39,70 39,70 C39,70 54,56.5 54,45 C54,36.7 47.3,30 39,30 Z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.2" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M39,40.5 A4.5,4.5 0 1,0 39,49.5 A4.5,4.5 0 1,0 39,40.5 Z" />
+
+    <!-- Right pin (Partner - Rose Crimson) -->
+    <path
+        android:fillColor="#FFF43F5E"
+        android:pathData="M69,34 C60.7,34 54,40.7 54,49 C54,60.5 69,74 69,74 C69,74 84,60.5 84,49 C84,40.7 77.3,34 69,34 Z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.2" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M69,44.5 A4.5,4.5 0 1,0 69,53.5 A4.5,4.5 0 1,0 69,44.5 Z" />
+
+    <!-- Central Tor Onion E2EE Key Spark -->
+    <path
+        android:fillColor="#FFFDE047"
+        android:pathData="M54,43 L56.5,47.5 L61,50 L56.5,52.5 L54,57 L51.5,52.5 L47,50 L51.5,47.5 Z" />
+</vector>

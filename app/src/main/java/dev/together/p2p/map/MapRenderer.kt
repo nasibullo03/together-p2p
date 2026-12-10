@@ -1,0 +1,41 @@
+package dev.together.p2p.map
+
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+
+@Composable
+fun PartnerMapView(
+    provider: MapProvider,
+    customStyleUrl: String,
+    tilesOverTor: Boolean,
+    torSocksPort: Int?,
+    selfMarker: MapMarkerData?,
+    partnerMarker: MapMarkerData?,
+    cameraTarget: MapCameraTarget,
+    cameraTrigger: Int,
+    onTileBlockedOverTor: (TileFallbackAction.ShowTorBlockedBanner) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (provider == MapProvider.GOOGLE_MAPS && GoogleMapsOption.isAvailableInBuild()) {
+        GoogleMapsOptionView(
+            selfMarker = selfMarker,
+            partnerMarker = partnerMarker,
+            cameraTarget = cameraTarget,
+            cameraTrigger = cameraTrigger,
+            modifier = modifier,
+        )
+    } else {
+        MapLibreMapView(
+            provider = provider,
+            customStyleUrl = customStyleUrl,
+            tilesOverTor = tilesOverTor,
+            torSocksPort = torSocksPort,
+            selfMarker = selfMarker,
+            partnerMarker = partnerMarker,
+            cameraTarget = cameraTarget,
+            cameraTrigger = cameraTrigger,
+            onTileBlockedOverTor = onTileBlockedOverTor,
+            modifier = modifier,
+        )
+    }
+}

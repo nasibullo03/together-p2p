@@ -9,10 +9,16 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+interface MasterCipher {
+    fun encrypt(plaintext: ByteArray): ByteArray
+    fun decrypt(blob: ByteArray): ByteArray
+    fun deleteKey()
+}
+
 class KeyStoreWrapper(
     private val alias: String = DEFAULT_ALIAS,
-) {
-    fun encrypt(plaintext: ByteArray): ByteArray {
+) : MasterCipher {
+    override fun encrypt(plaintext: ByteArray): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         val iv = cipher.iv
@@ -24,7 +30,7 @@ class KeyStoreWrapper(
             .array()
     }
 
-    fun decrypt(blob: ByteArray): ByteArray {
+    override fun decrypt(blob: ByteArray): ByteArray {
         val buf = ByteBuffer.wrap(blob)
         val ivLen = buf.int
         require(ivLen in 12..32) { "Invalid IV length: $ivLen" }
@@ -35,7 +41,7 @@ class KeyStoreWrapper(
         return cipher.doFinal(ciphertext)
     }
 
-    fun deleteKey() {
+    override fun deleteKey() {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         if (ks.containsAlias(alias)) {
             ks.deleteEntry(alias)

@@ -38,8 +38,7 @@ class PluggableTransportController(
             activeTransports += transportName
         }
         val port = ctrl.port(transportName).toInt()
-        val host = ctrl.localAddress(transportName).ifBlank { "127.0.0.1" }
-        return if (port > 0) host to port else null
+        return normalizeHostPort(ctrl.localAddress(transportName), port)
     }
 
     fun stopAll() {
@@ -48,5 +47,20 @@ class PluggableTransportController(
             runCatching { ctrl.stop(name) }
         }
         activeTransports.clear()
+    }
+
+    companion object {
+        internal fun normalizeHostPort(rawLocalAddress: String?, fallbackPort: Int): Pair<String, Int>? {
+            val raw = rawLocalAddress?.trim().orEmpty()
+            val colonIdx = raw.lastIndexOf(':')
+            if (colonIdx > 0 && ']' !in raw.substring(colonIdx + 1)) {
+                val parsedPort = raw.substring(colonIdx + 1).toIntOrNull()
+                val host = raw.substring(0, colonIdx).ifBlank { "127.0.0.1" }
+                val effectivePort = parsedPort?.takeIf { it in 1..65535 } ?: fallbackPort
+                return if (effectivePort in 1..65535) host to effectivePort else null
+            }
+            val host = raw.ifBlank { "127.0.0.1" }
+            return if (fallbackPort in 1..65535) host to fallbackPort else null
+        }
     }
 }

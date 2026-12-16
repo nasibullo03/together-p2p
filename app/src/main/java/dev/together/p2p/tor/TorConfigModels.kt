@@ -25,7 +25,7 @@ sealed interface TransportStep {
 }
 
 object TorBootstrapCascadePolicy {
-    const val DEFAULT_DIRECT_TIMEOUT_MS = 12_000L
+    const val DEFAULT_DIRECT_TIMEOUT_MS = 30_000L
 
     fun selectTransport(
         mode: StoredBridgeMode,

@@ -68,6 +68,15 @@ class TorConnectionRegressionTest {
     }
 
     @Test
+    fun pluggableTransportNormalizesHostPortWhenLocalAddressIncludesPort() {
+        assertEquals("127.0.0.1" to 44193, PluggableTransportController.normalizeHostPort("127.0.0.1:44193", 44193))
+        assertEquals("127.0.0.1" to 44193, PluggableTransportController.normalizeHostPort("127.0.0.1", 44193))
+        assertEquals("127.0.0.1" to 44193, PluggableTransportController.normalizeHostPort("", 44193))
+        assertEquals("[::1]" to 44193, PluggableTransportController.normalizeHostPort("[::1]:44193", 0))
+        assertEquals(null, PluggableTransportController.normalizeHostPort("", 0))
+    }
+
+    @Test
     fun torTransportBindsLocalHiddenServiceSocketToIpv4Loopback() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

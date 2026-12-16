@@ -574,6 +574,25 @@ private fun SessionKeyDialog(
                     text = "Создан: $createdText",
                     style = MaterialTheme.typography.bodySmall,
                 )
+                Text(
+                    text = "SOCKS5 Tor порт: ${state.torSocksPort ?: "—"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                )
+                state.lastDialStatus?.let { dial ->
+                    Text(
+                        text = "Канал P2P: $dial",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                state.lastTorDiagnostic?.let { diag ->
+                    Text(
+                        text = "Tor: $diag",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
         },
         confirmButton = {

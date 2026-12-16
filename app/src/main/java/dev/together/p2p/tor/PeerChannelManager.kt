@@ -1,6 +1,7 @@
 package dev.together.p2p.tor
 
 import android.content.Context
+import android.util.Log
 import dev.together.p2p.crypto.CryptoEngine
 import dev.together.p2p.protocol.FrameCodec
 import dev.together.p2p.protocol.NoiseSession
@@ -38,6 +39,9 @@ class PeerChannelManager(
     private val outboxProvider: () -> OutboxRepository,
     private val partnerDaoProvider: () -> PartnerDao,
     val torManager: TorTransportManager,
+    private val dialRetryInitialDelayMs: Long = 3_000L,
+    private val dialRetryMaxDelayMs: Long = 20_000L,
+    private val dialOverride: (suspend (String) -> Socket)? = null,
 ) {
     constructor(
         context: Context,
@@ -60,10 +64,12 @@ class PeerChannelManager(
     private var activeSocket: Socket? = null
     private var activeSession: NoiseSession? = null
     private var activeOutput: OutputStream? = null
+    private var activeSessionIsOutbound = false
     private var collectorsJob: Job? = null
     private var inboundJob: Job? = null
     private var outboundDialJob: Job? = null
     private var networkObserver: NetworkChangeObserver? = null
+    private var startedPairSignature: String? = null
     @Volatile private var dutySleeping = false
 
     private val _sessionFingerprint = MutableStateFlow<String?>(null)
@@ -75,12 +81,16 @@ class PeerChannelManager(
     private val _peerConnected = MutableStateFlow(false)
     val peerConnected: StateFlow<Boolean> = _peerConnected.asStateFlow()
 
+    private val _lastDialStatus = MutableStateFlow<String?>(null)
+    val lastDialStatus: StateFlow<String?> = _lastDialStatus.asStateFlow()
+
     private val _incomingMessages = MutableSharedFlow<PeerMessage>(extraBufferCapacity = 32)
     val incomingMessages: SharedFlow<PeerMessage> = _incomingMessages.asSharedFlow()
 
     private val avatarChunks = mutableMapOf<String, MutableMap<Int, ByteArray>>()
 
     var onPingNowReceived: (() -> Unit)? = null
+    var onPeerConnected: (() -> Unit)? = null
 
     fun startIfPaired() {
         val (id, ca) = prefsStore.loadIdentityKeys() ?: return
@@ -88,10 +98,13 @@ class PeerChannelManager(
         val settings = prefsStore.loadSettings()
         dutySleeping = false
 
+        val nextSignature = "${id.ed25519PrivateSeed.contentHashCode()}|${pair.partnerOnionAddress}|" +
+            "${settings.onionRotationEnabled}|${settings.bridgeMode.name}|${settings.customBridgeLines}"
+
         networkObserver = (networkObserver ?: NetworkChangeObserver(context, scope) {
             closeDeadSessionForNetworkSwitch()
             torManager.onNetworkChanged()
-            if (!dutySleeping) {
+            if (!dutySleeping && isTorConnected(torManager.status.value)) {
                 scheduleOutboundDial()
             }
         }).also { it.start() }
@@ -104,6 +117,14 @@ class PeerChannelManager(
             bridgeMode = settings.bridgeMode,
             customBridges = settings.customBridgeLines.lines(),
         )
+
+        if (collectorsJob?.isActive == true && startedPairSignature == nextSignature) {
+            if (!_peerConnected.value && isTorConnected(torManager.status.value)) {
+                scheduleOutboundDial()
+            }
+            return
+        }
+        startedPairSignature = nextSignature
 
         collectorsJob?.cancel()
         val parent = SupervisorJob(scope.coroutineContext[Job])
@@ -121,12 +142,7 @@ class PeerChannelManager(
         }
         collectorScope.launch(Dispatchers.IO) {
             torManager.status.collect { st ->
-                if (!dutySleeping && (
-                        st == TorStatus.CONNECTED_DIRECT ||
-                            st == TorStatus.CONNECTED_SNOWFLAKE ||
-                            st == TorStatus.CONNECTED_OBFS4
-                        )
-                ) {
+                if (!dutySleeping && isTorConnected(st)) {
                     scheduleOutboundDial()
                 }
             }
@@ -135,6 +151,7 @@ class PeerChannelManager(
 
     fun stopAll() {
         dutySleeping = false
+        startedPairSignature = null
         collectorsJob?.cancel()
         collectorsJob = null
         outboundDialJob?.cancel()
@@ -144,8 +161,25 @@ class PeerChannelManager(
         _peerConnected.value = false
         _sessionFingerprint.value = null
         _sessionCreatedAtMs.value = null
+        _lastDialStatus.value = null
         torManager.stop()
     }
+
+    fun nudgeDialIfNeeded() {
+        if (dutySleeping || _peerConnected.value) return
+        if (isTorConnected(torManager.status.value)) {
+            scheduleOutboundDial()
+        }
+    }
+
+    internal fun nudgeOutboundDialForTest() {
+        scheduleOutboundDial(bypassTorStatusCheck = true)
+    }
+
+    private fun isTorConnected(st: TorStatus): Boolean =
+        st == TorStatus.CONNECTED_DIRECT ||
+            st == TorStatus.CONNECTED_SNOWFLAKE ||
+            st == TorStatus.CONNECTED_OBFS4
 
     suspend fun sleepForDutyCycle() {
         dutySleeping = true
@@ -209,6 +243,7 @@ class PeerChannelManager(
         activeSession = null
         activeSocket = null
         activeOutput = null
+        activeSessionIsOutbound = false
     }
 
     private suspend fun closeDeadSessionForNetworkSwitch() {
@@ -218,45 +253,75 @@ class PeerChannelManager(
         }
     }
 
-    private fun scheduleOutboundDial() {
-        if (dutySleeping) return
+    private fun scheduleOutboundDial(bypassTorStatusCheck: Boolean = false) {
+        if (dutySleeping || _peerConnected.value) return
         if (outboundDialJob?.isActive == true) return
         outboundDialJob = scope.launch(Dispatchers.IO) {
-            torManager.ensureEpochUpToDate()
-            val (id, _) = prefsStore.loadIdentityKeys() ?: return@launch
-            val pair = prefsStore.loadPairConfig() ?: return@launch
-            val settings = prefsStore.loadSettings()
-            val plan = HiddenServicePlanner.plan(id, pair, settings.onionRotationEnabled)
-            val targets = (plan.partnerAddresses + pair.partnerOnionAddress).distinct()
+            var backoffMs = dialRetryInitialDelayMs
+            var attempt = 0
+            while (isActive && !dutySleeping && !_peerConnected.value &&
+                (bypassTorStatusCheck || isTorConnected(torManager.status.value))
+            ) {
+                attempt++
+                torManager.ensureEpochUpToDate()
+                val (id, _) = prefsStore.loadIdentityKeys() ?: return@launch
+                val pair = prefsStore.loadPairConfig() ?: return@launch
+                val settings = prefsStore.loadSettings()
+                val plan = HiddenServicePlanner.plan(id, pair, settings.onionRotationEnabled)
+                val targets = (plan.partnerAddresses + pair.partnerOnionAddress).distinct()
 
-            for (addr in targets) {
-                if (dutySleeping) return@launch
-                val socket = runCatching { torManager.dialPartner(addr) }.getOrNull() ?: continue
-                val eph = CryptoEngine.generateEphemeralSessionKey()
-                val session = try {
-                    runCatching {
-                        NoiseSession.performInitiatorHandshake(
-                            input = socket.getInputStream(),
-                            output = socket.getOutputStream(),
-                            selfIdentity = id,
-                            partnerIdentityX25519Pub = pair.partnerIdentityX25519Pub,
-                            pairRootSecret = pair.pairRootSecret,
-                            ephemeralKey = eph,
+                for (addr in targets) {
+                    if (!isActive || dutySleeping || _peerConnected.value) return@launch
+                    _lastDialStatus.value = "Попытка #$attempt: подключение к партнёру…"
+                    val socketResult = runCatching {
+                        dialOverride?.invoke(addr) ?: torManager.dialPartner(addr)
+                    }
+                    val socket = socketResult.getOrElse { err ->
+                        val reason = err.message ?: err.javaClass.simpleName
+                        Log.w(TAG, "Outbound dial #$attempt to ${addr.take(6)}... failed: $reason")
+                        _lastDialStatus.value = "Попытка #$attempt: $reason"
+                        continue
+                    }
+                    val eph = CryptoEngine.generateEphemeralSessionKey()
+                    val sessionResult = try {
+                        runCatching {
+                            NoiseSession.performInitiatorHandshake(
+                                input = socket.getInputStream(),
+                                output = socket.getOutputStream(),
+                                selfIdentity = id,
+                                partnerIdentityX25519Pub = pair.partnerIdentityX25519Pub,
+                                pairRootSecret = pair.pairRootSecret,
+                                ephemeralKey = eph,
+                            )
+                        }
+                    } finally {
+                        eph.zeroize()
+                    }
+                    val session = sessionResult.getOrNull()
+                    if (session != null) {
+                        val selfPrimary = ConnectionArbiter.shouldInitiatePrimary(
+                            id.x25519Public,
+                            pair.partnerIdentityX25519Pub,
                         )
-                    }.getOrNull()
-                } finally {
-                    eph.zeroize()
+                        installSession(
+                            socket = socket,
+                            session = session,
+                            isOutbound = true,
+                            selfPrimary = selfPrimary,
+                            ephCreatedAt = eph.createdAtUtcMs,
+                        )
+                        return@launch
+                    } else {
+                        val hsErr = sessionResult.exceptionOrNull()?.message ?: "handshake failed"
+                        Log.w(TAG, "Noise initiator handshake #$attempt failed: $hsErr")
+                        _lastDialStatus.value = "Попытка #$attempt: ошибка рукопожатия ($hsErr)"
+                        runCatching { socket.close() }
+                    }
                 }
-                if (session != null) {
-                    val selfPrimary = ConnectionArbiter.shouldInitiatePrimary(
-                        id.x25519Public,
-                        pair.partnerIdentityX25519Pub,
-                    )
-                    installSession(socket, session, isOutbound = true, selfPrimary = selfPrimary, ephCreatedAt = eph.createdAtUtcMs)
-                    return@launch
-                } else {
-                    runCatching { socket.close() }
-                }
+
+                if (!isActive || dutySleeping || _peerConnected.value) return@launch
+                delay(backoffMs)
+                backoffMs = (backoffMs * 2L).coerceAtMost(dialRetryMaxDelayMs)
             }
         }
     }
@@ -271,7 +336,7 @@ class PeerChannelManager(
             return
         }
         val eph = CryptoEngine.generateEphemeralSessionKey()
-        val session = try {
+        val sessionResult = try {
             runCatching {
                 NoiseSession.performResponderHandshake(
                     input = socket.getInputStream(),
@@ -281,11 +346,14 @@ class PeerChannelManager(
                     pairRootSecret = pair.pairRootSecret,
                     ephemeralKey = eph,
                 )
-            }.getOrNull()
+            }
         } finally {
             eph.zeroize()
         }
+        val session = sessionResult.getOrNull()
         if (session == null) {
+            val err = sessionResult.exceptionOrNull()?.message ?: "responder handshake failed"
+            Log.w(TAG, "Incoming Noise handshake failed: $err")
             runCatching { socket.close() }
             return
         }
@@ -310,14 +378,16 @@ class PeerChannelManager(
                 activeSocket = socket
                 activeSession = session
                 activeOutput = socket.getOutputStream()
+                activeSessionIsOutbound = isOutbound
                 _sessionFingerprint.value = session.keyFingerprint()
                 _sessionCreatedAtMs.value = ephCreatedAt
                 _peerConnected.value = true
+                _lastDialStatus.value = "P2P Noise-канал активен"
                 true
             } else {
                 val action = ConnectionArbiter.resolveSimultaneousOpen(
-                    hasInbound = !isOutbound || hadExisting,
-                    hasOutbound = isOutbound || hadExisting,
+                    hasInbound = !isOutbound || !activeSessionIsOutbound,
+                    hasOutbound = isOutbound || activeSessionIsOutbound,
                     selfIsPrimaryInitiator = selfPrimary,
                 )
                 val replaceWithNew = (isOutbound && action == ArbitrationAction.KEEP_OUTBOUND_CLOSE_INBOUND) ||
@@ -327,9 +397,11 @@ class PeerChannelManager(
                     activeSocket = socket
                     activeSession = session
                     activeOutput = socket.getOutputStream()
+                    activeSessionIsOutbound = isOutbound
                     _sessionFingerprint.value = session.keyFingerprint()
                     _sessionCreatedAtMs.value = ephCreatedAt
                     _peerConnected.value = true
+                    _lastDialStatus.value = "P2P Noise-канал активен"
                     true
                 } else {
                     false
@@ -343,7 +415,11 @@ class PeerChannelManager(
             return
         }
 
+        if (!isOutbound) {
+            outboundDialJob?.cancel()
+        }
         startReadLoop(socket.getInputStream(), socket.getOutputStream(), session)
+        onPeerConnected?.invoke()
         flushOutboxNow()
     }
 
@@ -356,22 +432,29 @@ class PeerChannelManager(
                     val msg = session.decryptMessage(frame)
                     handleInboundMessage(msg, output, session)
                 }
-            } catch (_: Exception) {
+            } catch (t: Exception) {
+                Log.w(TAG, "Peer read loop ended: ${t.message}")
                 sessionMutex.withLock {
                     if (activeSession === session) {
                         activeSession = null
                         activeOutput = null
+                        activeSessionIsOutbound = false
                         _peerConnected.value = false
+                        _lastDialStatus.value = "Связь прервана, переподключение…"
                     }
                 }
-                if (!dutySleeping && isActive) {
+                if (!dutySleeping && isActive && isTorConnected(torManager.status.value)) {
                     delay(2_000L)
-                    if (!dutySleeping) {
+                    if (!dutySleeping && !_peerConnected.value) {
                         scheduleOutboundDial()
                     }
                 }
             }
         }
+    }
+
+    companion object {
+        private const val TAG = "PeerChannelManager"
     }
 
     private suspend fun handleInboundMessage(

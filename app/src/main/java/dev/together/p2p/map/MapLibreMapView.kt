@@ -14,6 +14,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.together.p2p.tor.Socks5Connector
 import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
@@ -187,7 +188,7 @@ private fun buildMapTilesHttpClient(
     }
 
     if (tilesOverTor && torSocksPort != null && torSocksPort > 0) {
-        val socksAddr = InetSocketAddress(InetAddress.getLoopbackAddress(), torSocksPort)
+        val socksAddr = InetSocketAddress(Socks5Connector.ipv4Loopback(), torSocksPort)
         val proxy = Proxy(Proxy.Type.SOCKS, socksAddr)
         // Prevent local clearnet DNS lookup by resolving to placeholder address + dialing unresolved host over SOCKS5h.
         builder.dns(object : Dns {

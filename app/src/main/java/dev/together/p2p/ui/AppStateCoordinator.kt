@@ -72,6 +72,8 @@ data class AppUiState(
     val peerConnected: Boolean = false,
     val sessionFingerprint: String? = null,
     val sessionCreatedAtMs: Long? = null,
+    val lastDialStatus: String? = null,
+    val lastTorDiagnostic: String? = null,
     val pingStatusBanner: String? = null,
     val pendingGoogleMapsConsent: Boolean = false,
     val pendingOverwriteUri: String? = null,
@@ -351,6 +353,8 @@ class AppStateCoordinator(
         peerConnected: Boolean,
         fingerprint: String?,
         createdAtMs: Long?,
+        lastDialStatus: String? = null,
+        lastTorDiagnostic: String? = null,
     ) {
         _state.update {
             it.copy(
@@ -359,6 +363,8 @@ class AppStateCoordinator(
                 peerConnected = peerConnected,
                 sessionFingerprint = fingerprint,
                 sessionCreatedAtMs = createdAtMs,
+                lastDialStatus = lastDialStatus,
+                lastTorDiagnostic = lastTorDiagnostic,
             )
         }
     }

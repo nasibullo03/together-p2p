@@ -40,6 +40,7 @@ class LocationForegroundService : Service() {
     private var dutyLoopJob: Job? = null
     private var startedActive = false
     private var lastSentLocation: Location? = null
+    private var lastPublishedAtMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -53,6 +54,9 @@ class LocationForegroundService : Service() {
                     scope.launch { publishLocation(fresh) }
                 }
             }
+        }
+        peerChannelManager.onPeerConnected = {
+            scope.launch { publishCurrentOrFreshLocation() }
         }
         locationTracker = SystemLocationTracker(this) { loc ->
             val prev = lastSentLocation
@@ -110,6 +114,7 @@ class LocationForegroundService : Service() {
             peerChannelManager.startIfPaired()
             motionDetector.start()
             startDutyLoop()
+            scope.launch { publishCurrentOrFreshLocation() }
         }
     }
 
@@ -129,19 +134,33 @@ class LocationForegroundService : Service() {
             return
         }
         locationTracker.start(decision.locationPollIntervalMs, decision.minDistanceMeters)
+        scope.launch { publishCurrentOrFreshLocation() }
     }
 
     private fun startDutyLoop() {
         dutyLoopJob?.cancel()
         dutyLoopJob = scope.launch {
             while (isActive) {
-                delay(60_000L)
+                delay(15_000L)
                 val decision = controller.evaluate()
                 locationTracker.start(decision.locationPollIntervalMs, decision.minDistanceMeters)
+                if (!peerChannelManager.peerConnected.value && decision.torAwake) {
+                    peerChannelManager.nudgeDialIfNeeded()
+                }
+                if (decision.mode == TrackingMode.LIVE &&
+                    System.currentTimeMillis() - lastPublishedAtMs >= 12_000L
+                ) {
+                    locationTracker.requestFreshFix { fresh ->
+                        if (fresh != null) {
+                            scope.launch { publishLocation(fresh) }
+                        }
+                    }
+                }
                 when (decision.cycleAction) {
                     TorCycleAction.SLEEP -> peerChannelManager.sleepForDutyCycle()
                     TorCycleAction.WAKE_CHECKIN -> {
                         peerChannelManager.wakeFromDutyCycle()
+                        peerChannelManager.nudgeDialIfNeeded()
                         // Wait up to 45s for Tor + peer connect + flush before returning to stationary sleep
                         var waited = 0L
                         while (isActive && waited < 45_000L) {
@@ -163,9 +182,27 @@ class LocationForegroundService : Service() {
         }
     }
 
+    private suspend fun publishCurrentOrFreshLocation() {
+        val now = System.currentTimeMillis()
+        if (lastPublishedAtMs > 0L && now - lastPublishedAtMs < 5_000L) {
+            return
+        }
+        val cached = locationTracker.getBestLastKnownLocation()
+        if (cached != null) {
+            publishLocation(cached)
+        }
+        locationTracker.requestFreshFix { fresh ->
+            if (fresh != null && (cached == null || fresh.time > cached.time)) {
+                scope.launch { publishLocation(fresh) }
+            }
+        }
+    }
+
     private suspend fun publishLocation(loc: Location) {
         val settings = prefsStore.loadSettings()
         if (settings.isInvisiblePaused) return
+        lastSentLocation = loc
+        lastPublishedAtMs = System.currentTimeMillis()
         val battery = locationTracker.readBatterySnapshot()
         val decision = controller.evaluate()
         val packet = PeerMessage.LocationPacket(
@@ -211,6 +248,7 @@ class LocationForegroundService : Service() {
         motionDetector.stop()
         locationTracker.stop()
         peerChannelManager.onPingNowReceived = null
+        peerChannelManager.onPeerConnected = null
         scope.cancel()
         super.onDestroy()
     }

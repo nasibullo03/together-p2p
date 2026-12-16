@@ -164,7 +164,12 @@ object TorHiddenServiceFiles {
         restrictOwnerOnly(authFile, isDir = false)
     }
 
-    private fun restrictOwnerOnly(file: File, isDir: Boolean) {
+    private fun restrictOwnerOnly(file: File, isDir: Boolean) =
+        TorFilePermissions.restrictOwnerOnly(file, isDir)
+}
+
+internal object TorFilePermissions {
+    fun restrictOwnerOnly(file: File, isDir: Boolean) {
         file.setReadable(false, false)
         file.setReadable(true, true)
         file.setWritable(false, false)
@@ -174,6 +179,34 @@ object TorHiddenServiceFiles {
             file.setExecutable(true, true)
         } else {
             file.setExecutable(false, false)
+        }
+    }
+}
+
+object TorClientAuthFiles {
+    fun prepareDirectory(
+        authDir: File,
+        partnerOnionAddresses: List<String>,
+        selfClientAuthPrivateKey32: ByteArray,
+    ) {
+        if (!authDir.exists()) authDir.mkdirs()
+        TorFilePermissions.restrictOwnerOnly(authDir, isDir = true)
+
+        val hosts = partnerOnionAddresses
+            .map { it.lowercase().removeSuffix(".onion") }
+            .filter { it.length == 56 }
+            .distinct()
+        val expectedNames = hosts.map { "$it.auth_private" }.toSet()
+
+        authDir.listFiles()
+            ?.filter { it.name.endsWith(".auth_private") && it.name !in expectedNames }
+            ?.forEach { it.delete() }
+
+        val b32Priv = CryptoEngine.x25519KeyToTorBase32(selfClientAuthPrivateKey32)
+        for (host56 in hosts) {
+            val file = File(authDir, "$host56.auth_private")
+            file.writeText("$host56:descriptor:x25519:$b32Priv\n", Charsets.US_ASCII)
+            TorFilePermissions.restrictOwnerOnly(file, isDir = false)
         }
     }
 }

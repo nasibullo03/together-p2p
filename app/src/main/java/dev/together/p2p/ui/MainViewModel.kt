@@ -51,15 +51,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
-            combine(
+            val coreFlow = combine(
                 torManager.status,
                 torManager.socksPort,
                 channelManager.peerConnected,
                 channelManager.sessionFingerprint,
                 channelManager.sessionCreatedAtMs,
             ) { st, sp, conn, fp, ts ->
-                coordinator.updateChannelTelemetry(st, sp, conn, fp, ts)
+                ChannelTelemetryTuple(st, sp, conn, fp, ts)
+            }
+            combine(
+                coreFlow,
+                channelManager.lastDialStatus,
+                torManager.lastTorDiagnostic,
+            ) { core, dialStatus, torDiag ->
+                coordinator.updateChannelTelemetry(
+                    torStatus = core.status,
+                    socksPort = core.socksPort,
+                    peerConnected = core.peerConnected,
+                    fingerprint = core.fingerprint,
+                    createdAtMs = core.createdAtMs,
+                    lastDialStatus = dialStatus,
+                    lastTorDiagnostic = torDiag,
+                )
             }.collect {}
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            channelManager.peerConnected.collect { connected ->
+                if (connected) {
+                    syncCurrentProfileToPartner()
+                }
+            }
         }
 
         if (prefsStore.loadPairConfig()?.sasVerified == true) {
@@ -168,8 +191,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveDisplayNameAndSync(name: String) {
         coordinator.saveProfile(name, null, null)
         viewModelScope.launch(Dispatchers.IO) {
-            sendProfileToPartner(ByteArray(0), coordinator.state.value.profile.avatarSha256)
+            syncCurrentProfileToPartner()
         }
+    }
+
+    private suspend fun syncCurrentProfileToPartner() {
+        val profile = coordinator.state.value.profile
+        val avatarBytes = profile.avatarPath
+            ?.let { path -> runCatching { File(path).takeIf { it.exists() }?.readBytes() }.getOrNull() }
+            ?: ByteArray(0)
+        sendProfileToPartner(avatarBytes, profile.avatarSha256)
     }
 
     private suspend fun sendProfileToPartner(avatarBytes: ByteArray, sha256: String?) {
@@ -206,6 +237,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun pingPartner() {
+        channelManager.nudgeDialIfNeeded()
         viewModelScope.launch {
             coordinator.onPingPartnerClicked(
                 isPeerConnected = coordinator.state.value.peerConnected,
@@ -315,4 +347,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Shared TorTransportManager, PeerChannelManager, and AppDatabase remain managed by AppContainer
         super.onCleared()
     }
+
+    private data class ChannelTelemetryTuple(
+        val status: dev.together.p2p.tor.TorStatus,
+        val socksPort: Int?,
+        val peerConnected: Boolean,
+        val fingerprint: String?,
+        val createdAtMs: Long?,
+    )
 }

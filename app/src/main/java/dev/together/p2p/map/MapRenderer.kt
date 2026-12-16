@@ -15,6 +15,7 @@ fun PartnerMapView(
     cameraTrigger: Int,
     onTileBlockedOverTor: (TileFallbackAction.ShowTorBlockedBanner) -> Unit,
     modifier: Modifier = Modifier,
+    historyOverlay: HistoryRouteOverlay = HistoryRouteOverlay(),
 ) {
     if (provider == MapProvider.GOOGLE_MAPS && GoogleMapsOption.isAvailableInBuild()) {
         GoogleMapsOptionView(
@@ -23,6 +24,7 @@ fun PartnerMapView(
             cameraTarget = cameraTarget,
             cameraTrigger = cameraTrigger,
             modifier = modifier,
+            historyOverlay = historyOverlay,
         )
     } else {
         MapLibreMapView(
@@ -36,6 +38,7 @@ fun PartnerMapView(
             cameraTrigger = cameraTrigger,
             onTileBlockedOverTor = onTileBlockedOverTor,
             modifier = modifier,
+            historyOverlay = historyOverlay,
         )
     }
 }

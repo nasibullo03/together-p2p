@@ -7,3 +7,6 @@
 -keep class IPtProxy.** { *; }
 -keep class go.** { *; }
 -keep class org.maplibre.** { *; }
+-keep class dev.together.p2p.protocol.** { *; }
+-keep class dev.together.p2p.storage.** { *; }
+-keep class dev.together.p2p.updater.** { *; }

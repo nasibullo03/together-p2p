@@ -59,6 +59,25 @@ class OutboxRepository(
         )
     }
 
+    suspend fun replaceProfileBatch(
+        packets: List<PeerMessage.ProfilePacket>,
+        createdAtMs: Long = System.currentTimeMillis(),
+        ttlMs: Long = DEFAULT_PROFILE_TTL_MS,
+    ) {
+        outboxDao.deleteByKind(KIND_PROFILE)
+        packets.forEach { packet ->
+            outboxDao.insert(
+                OutboxEntity(
+                    seqId = packet.seqId,
+                    kind = KIND_PROFILE,
+                    payloadBytes = PeerMessage.encode(packet),
+                    createdAtMs = createdAtMs,
+                    expiresAtMs = createdAtMs + ttlMs,
+                )
+            )
+        }
+    }
+
     suspend fun pendingMessages(nowUtcMs: Long = System.currentTimeMillis()): List<QueuedMessage> =
         outboxDao.listActive(nowUtcMs).map {
             QueuedMessage(seqId = it.seqId, message = PeerMessage.decode(it.payloadBytes))

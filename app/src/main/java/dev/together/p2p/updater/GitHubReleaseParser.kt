@@ -2,6 +2,7 @@ package dev.together.p2p.updater
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 
 data class GitHubReleaseInfo(
@@ -36,52 +37,82 @@ private data class RawAssetDto(
 object GitHubReleaseParser {
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val versionTokenRegex = Regex("(\\d+(?:\\.\\d+)*)")
+    private val hrefRegex = Regex("""href=["']([^"']+/releases/download/[^"']+)["']""")
 
     fun parseLatestRelease(rawJson: String): GitHubReleaseInfo? {
-        val dto = runCatching { json.decodeFromString<RawReleaseDto>(rawJson) }.getOrNull() ?: return null
-        if (dto.draft || dto.prerelease || dto.tagName.isBlank()) return null
+        val dto = runCatching {
+            json.decodeFromString(RawReleaseDto.serializer(), rawJson)
+        }.getOrNull() ?: return null
+        return toReleaseInfo(dto)
+    }
 
-        val apkCandidates = dto.assets.filter {
-            it.name.endsWith(".apk", ignoreCase = true) && it.downloadUrl.startsWith("https://")
+    fun parseHighestValidReleaseFromList(rawJson: String): GitHubReleaseInfo? {
+        val list = runCatching {
+            json.decodeFromString(ListSerializer(RawReleaseDto.serializer()), rawJson)
+        }.getOrNull() ?: return null
+        return list
+            .asSequence()
+            .filter { !it.draft && !it.prerelease && !isPreReleaseTag(it.tagName) }
+            .mapNotNull(::toReleaseInfo)
+            .maxWithOrNull { a, b -> compareVersions(a.tagName, b.tagName) }
+    }
+
+    fun parseWebExpandedAssets(
+        repo: String,
+        tagName: String,
+        expandedAssetsHtml: String,
+    ): GitHubReleaseInfo? {
+        val cleanTag = tagName.trim()
+        if (cleanTag.isBlank() || isPreReleaseTag(cleanTag)) return null
+        val urls = hrefRegex.findAll(expandedAssetsHtml)
+            .map { match ->
+                val rawHref = match.groupValues[1]
+                when {
+                    rawHref.startsWith("https://") -> rawHref
+                    rawHref.startsWith("/") -> "https://github.com$rawHref"
+                    else -> "https://github.com/$rawHref"
+                }
+            }
+            .distinct()
+            .toList()
+
+        val candidates = urls.map { url ->
+            RawAssetDto(
+                name = url.substringAfterLast('/'),
+                size = 0L,
+                downloadUrl = url,
+            )
         }
-        val preferredApk = apkCandidates.firstOrNull { it.name.contains("github", ignoreCase = true) }
-            ?: apkCandidates.firstOrNull { !it.name.contains("play", ignoreCase = true) }
-            ?: apkCandidates.firstOrNull()
-            ?: return null
-
-        val checksumAsset = dto.assets.firstOrNull {
-            (it.name.equals("SHA256SUMS.txt", ignoreCase = true) || it.name.endsWith(".sha256", ignoreCase = true)) &&
-                it.downloadUrl.startsWith("https://")
-        }
-
+        val preferredApk = selectPreferredApk(candidates) ?: return null
+        val checksumUrl = selectChecksumUrl(candidates)
         return GitHubReleaseInfo(
-            tagName = dto.tagName.trim(),
-            title = dto.name.ifBlank { dto.tagName }.trim(),
-            notes = dto.body.trim(),
-            htmlUrl = dto.htmlUrl.trim(),
+            tagName = cleanTag,
+            title = cleanTag,
+            notes = "",
+            htmlUrl = "https://github.com/$repo/releases/tag/$cleanTag",
             apkAssetName = preferredApk.name,
             apkDownloadUrl = preferredApk.downloadUrl,
             apkSizeBytes = preferredApk.size,
-            checksumAssetUrl = checksumAsset?.downloadUrl,
+            checksumAssetUrl = checksumUrl,
         )
     }
 
     fun isNewerVersion(currentVersion: String, latestTag: String): Boolean {
-        val cleanLatest = latestTag.trim().removePrefix("v").removePrefix("V")
-        if (cleanLatest.contains('-')) {
-            // Skip pre-release suffixes (e.g., 1.0.0-beta) for automatic updates
-            return false
-        }
-        val curParts = parseVersionNumbers(currentVersion)
-        val newParts = parseVersionNumbers(cleanLatest)
-        val maxLen = maxOf(curParts.size, newParts.size)
+        if (isPreReleaseTag(latestTag)) return false
+        return compareVersions(currentVersion, latestTag) < 0
+    }
+
+    fun compareVersions(a: String, b: String): Int {
+        val partsA = parseVersionNumbers(a)
+        val partsB = parseVersionNumbers(b)
+        val maxLen = maxOf(partsA.size, partsB.size)
         for (i in 0 until maxLen) {
-            val c = curParts.getOrElse(i) { 0 }
-            val n = newParts.getOrElse(i) { 0 }
-            if (n > c) return true
-            if (n < c) return false
+            val va = partsA.getOrElse(i) { 0 }
+            val vb = partsB.getOrElse(i) { 0 }
+            if (va != vb) return va.compareTo(vb)
         }
-        return false
+        return 0
     }
 
     fun extractExpectedSha256(checksumContent: String, targetFileName: String): String? {
@@ -98,11 +129,47 @@ object GitHubReleaseParser {
         return null
     }
 
-    private fun parseVersionNumbers(version: String): List<Int> =
-        version.trim()
-            .removePrefix("v")
-            .removePrefix("V")
-            .substringBefore('-')
+    private fun toReleaseInfo(dto: RawReleaseDto): GitHubReleaseInfo? {
+        if (dto.draft || dto.prerelease || dto.tagName.isBlank()) return null
+        val preferredApk = selectPreferredApk(dto.assets) ?: return null
+        val checksumUrl = selectChecksumUrl(dto.assets)
+        return GitHubReleaseInfo(
+            tagName = dto.tagName.trim(),
+            title = dto.name.ifBlank { dto.tagName }.trim(),
+            notes = dto.body.trim(),
+            htmlUrl = dto.htmlUrl.trim(),
+            apkAssetName = preferredApk.name,
+            apkDownloadUrl = preferredApk.downloadUrl,
+            apkSizeBytes = preferredApk.size,
+            checksumAssetUrl = checksumUrl,
+        )
+    }
+
+    private fun selectPreferredApk(assets: List<RawAssetDto>): RawAssetDto? {
+        val apkCandidates = assets.filter {
+            it.name.endsWith(".apk", ignoreCase = true) && it.downloadUrl.startsWith("https://")
+        }
+        return apkCandidates.firstOrNull { it.name.contains("github", ignoreCase = true) }
+            ?: apkCandidates.firstOrNull { !it.name.contains("play", ignoreCase = true) }
+            ?: apkCandidates.firstOrNull()
+    }
+
+    private fun selectChecksumUrl(assets: List<RawAssetDto>): String? =
+        assets.firstOrNull {
+            (it.name.equals("SHA256SUMS.txt", ignoreCase = true) || it.name.endsWith(".sha256", ignoreCase = true)) &&
+                it.downloadUrl.startsWith("https://")
+        }?.downloadUrl
+
+    private fun isPreReleaseTag(tag: String): Boolean {
+        val clean = tag.trim().removePrefix("v").removePrefix("V")
+        return clean.contains('-')
+    }
+
+    private fun parseVersionNumbers(version: String): List<Int> {
+        val clean = version.trim().substringBefore('-')
+        val match = versionTokenRegex.find(clean) ?: return emptyList()
+        return match.groupValues[1]
             .split('.')
-            .map { seg -> seg.filter { it.isDigit() }.toIntOrNull() ?: 0 }
+            .map { seg -> seg.toIntOrNull() ?: 0 }
+    }
 }

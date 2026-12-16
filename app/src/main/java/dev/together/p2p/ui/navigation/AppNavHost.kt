@@ -210,9 +210,15 @@ fun AppNavHost(
                 onDismissTorBlockedBanner = { coordinator.updateTorTileBlockedBanner(null) },
                 onTileBlockedOverTor = { banner -> coordinator.updateTorTileBlockedBanner(banner) },
                 onPingPartner = { viewModel.pingPartner() },
+                onSendPulse = { kind -> viewModel.sendPulse(kind) },
+                onProbePresence = { viewModel.probePartnerPresenceNow() },
                 onDismissPingBanner = { coordinator.clearPingBanner() },
-                onToggleInvisible = { viewModel.toggleInvisiblePause() },
-                onToggleLive = { viewModel.toggleLiveMode() },
+                onDismissLoveBanner = { viewModel.dismissLoveBanner() },
+                onSelectTrackingMode = { mode -> viewModel.setTrackingMode(mode) },
+                onSelectHistoryFilter = { f -> viewModel.setHistoryFilter(f) },
+                onSelectHistoryWindowHours = { hrs -> viewModel.setHistoryWindowHours(hrs) },
+                onChangeHistoryReplay = { prog -> viewModel.setHistoryReplayProgress(prog) },
+                onWipeHistory = { viewModel.wipeHistoryNow() },
                 onOpenSettings = { coordinator.navigate(AppDestination.SETTINGS) },
                 onOpenPairing = { coordinator.navigate(AppDestination.PAIRING) },
             )
@@ -227,6 +233,7 @@ fun AppNavHost(
                 onDownloadUpdate = { rel -> viewModel.downloadUpdate(rel) },
                 onInstallReadyUpdate = { viewModel.installReadyUpdate(context) },
                 onOpenInstallSettings = { viewModel.openInstallPermissionSettings(context) },
+                onWipeHistory = { viewModel.wipeHistoryNow() },
                 onWipeAllData = { viewModel.wipeAllData() },
             )
         }

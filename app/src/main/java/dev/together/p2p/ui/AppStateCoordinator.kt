@@ -6,13 +6,17 @@ import dev.together.p2p.crypto.IdentityKeys
 import dev.together.p2p.crypto.PairBundle
 import dev.together.p2p.crypto.PairingCodec
 import dev.together.p2p.crypto.SasVerifier
+import dev.together.p2p.location.TrackingMode
+import dev.together.p2p.map.HistoryOwnerFilter
 import dev.together.p2p.map.MapProvider
 import dev.together.p2p.map.TileFallbackAction
 import dev.together.p2p.permissions.PermissionStatus
+import dev.together.p2p.protocol.ActivityState
 import dev.together.p2p.protocol.PeerMessage
 import dev.together.p2p.protocol.PulseType
 import dev.together.p2p.storage.AppDatabase
 import dev.together.p2p.storage.AppSettings
+import dev.together.p2p.storage.MovementPointEntity
 import dev.together.p2p.storage.OutboxRepository
 import dev.together.p2p.storage.PairConfig
 import dev.together.p2p.storage.PartnerDao
@@ -50,7 +54,14 @@ data class UiSettingsModel(
     val tilesOverTor: Boolean = false,
     val customMapStyleUrl: String = "",
     val appSettings: AppSettings = AppSettings(),
-)
+) {
+    val activeTrackingMode: TrackingMode
+        get() = when {
+            appSettings.isInvisiblePaused -> TrackingMode.PAUSED
+            appSettings.liveModeEnabled -> TrackingMode.LIVE
+            else -> TrackingMode.BALANCED_BACKGROUND
+        }
+}
 
 data class AppUiState(
     val destination: AppDestination = AppDestination.WELCOME,
@@ -80,6 +91,17 @@ data class AppUiState(
     val torTileBlockedBanner: TileFallbackAction.ShowTorBlockedBanner? = null,
     val permissions: PermissionStatus = PermissionStatus(false, false, false, false, false, false),
     val updateState: UpdateState = UpdateState.Idle,
+    val presenceOnline: Boolean = false,
+    val presenceRttMs: Long? = null,
+    val presenceMeasuredAtMs: Long? = null,
+    val incomingLoveBanner: String? = null,
+    val selfBatteryPct: Int? = null,
+    val selfActivityState: ActivityState = ActivityState.STILL,
+    val historyPoints: List<MovementPointEntity> = emptyList(),
+    val historyFilter: HistoryOwnerFilter = HistoryOwnerFilter.BOTH,
+    val historyWindowHours: Int = 24,
+    val historyReplayProgress: Float? = null,
+    val historyExpanded: Boolean = false,
 ) {
     val canFinalizeMutualExchange: Boolean
         get() = importedPartnerBundle != null && selfCodeShared
@@ -238,10 +260,13 @@ class AppStateCoordinator(
         prefsStore.savePairConfig(cfg)
         prefsStore.clearPendingSelfNonce()
         pendingDerivedConfig = cfg
+        val updatedSettings = prefsStore.loadSettings().copy(autostartEnabled = true)
+        prefsStore.saveSettings(updatedSettings)
         _state.update {
             it.copy(
                 pairingStep = PairingStep.PAIRED,
                 destination = AppDestination.MAIN_MAP,
+                settings = updatedSettings.toUiModel(),
             )
         }
     }
@@ -295,6 +320,78 @@ class AppStateCoordinator(
             AppStrings.QUEUED_PING_BANNER
         }
         _state.update { it.copy(pingStatusBanner = msg) }
+    }
+
+    fun setTrackingMode(mode: TrackingMode) {
+        updateAppSettings { cur ->
+            when (mode) {
+                TrackingMode.LIVE -> cur.copy(liveModeEnabled = true, isInvisiblePaused = false)
+                TrackingMode.PAUSED -> cur.copy(liveModeEnabled = false, isInvisiblePaused = true)
+                TrackingMode.BALANCED_BACKGROUND -> cur.copy(liveModeEnabled = false, isInvisiblePaused = false)
+            }
+        }
+    }
+
+    fun updatePresenceTelemetry(online: Boolean, rttMs: Long?, measuredAtMs: Long?) {
+        _state.update {
+            it.copy(
+                presenceOnline = online,
+                presenceRttMs = rttMs,
+                presenceMeasuredAtMs = measuredAtMs,
+            )
+        }
+    }
+
+    fun updateSelfTelemetry(batteryPct: Int?, activityState: ActivityState) {
+        _state.update { it.copy(selfBatteryPct = batteryPct, selfActivityState = activityState) }
+    }
+
+    fun updateIncomingLoveBanner(banner: String?) {
+        _state.update { it.copy(incomingLoveBanner = banner) }
+    }
+
+    fun setHistoryPoints(points: List<MovementPointEntity>) {
+        _state.update { it.copy(historyPoints = points) }
+    }
+
+    fun setHistoryFilter(filter: HistoryOwnerFilter) {
+        _state.update { it.copy(historyFilter = filter) }
+    }
+
+    fun setHistoryWindowHours(hours: Int) {
+        _state.update { it.copy(historyWindowHours = hours) }
+    }
+
+    fun setHistoryReplayProgress(progress: Float?) {
+        _state.update { it.copy(historyReplayProgress = progress) }
+    }
+
+    fun setHistoryExpanded(expanded: Boolean) {
+        _state.update { it.copy(historyExpanded = expanded) }
+    }
+
+    suspend fun onPulseClicked(
+        isPeerConnected: Boolean,
+        pulseType: PulseType,
+        sendDirect: suspend (PeerMessage.PulsePacket) -> Boolean,
+    ) {
+        val pkt = PeerMessage.PulsePacket(
+            seqId = prefsStore.nextSeqId(),
+            pulseType = pulseType,
+            timestampUtcMs = System.currentTimeMillis(),
+            protocolCaps = PeerMessage.CAP_V2_FEATURES,
+        )
+        if (isPeerConnected && sendDirect(pkt)) {
+            val msg = when (pulseType) {
+                PulseType.MISS_YOU -> "Отправлено партнёру: «Скучаю ❤️»"
+                PulseType.WAVE -> "Отправлено партнёру: «Привет 👋»"
+                else -> "Запрос геопозиции отправлен в реальном времени"
+            }
+            _state.update { it.copy(pingStatusBanner = msg) }
+        } else {
+            outboxProvider().enqueuePulse(pkt)
+            _state.update { it.copy(pingStatusBanner = AppStrings.QUEUED_PING_BANNER) }
+        }
     }
 
     fun clearPingBanner() {

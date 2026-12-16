@@ -26,7 +26,10 @@ class NetworkChangeObserver(
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
-            processNetworkSignal(buildKey(network, caps), isLoss = false)
+            val validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+            if (validated) {
+                processNetworkSignal(buildKey(network, caps), isLoss = false)
+            }
         }
 
         override fun onLost(network: Network) {
@@ -42,15 +45,30 @@ class NetworkChangeObserver(
 
     fun start() {
         if (registered) return
+        val activeNet = runCatching { cm.activeNetwork }.getOrNull()
+        val activeCaps = activeNet?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
+        val activeValidated = activeCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
         synchronized(stateLock) {
-            baselineRecorded = false
-            lastNetworkKey = null
-            hadLossSinceChange = false
+            if (activeNet != null && activeValidated) {
+                baselineRecorded = true
+                lastNetworkKey = buildKey(activeNet, activeCaps)
+                hadLossSinceChange = false
+            } else {
+                baselineRecorded = true
+                lastNetworkKey = null
+                hadLossSinceChange = true
+            }
         }
-        val req = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
-        cm.registerNetworkCallback(req, callback)
+        val registeredDefault = runCatching {
+            cm.registerDefaultNetworkCallback(callback)
+            true
+        }.getOrDefault(false)
+        if (!registeredDefault) {
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(req, callback)
+        }
         registered = true
     }
 
@@ -66,7 +84,19 @@ class NetworkChangeObserver(
         }
     }
 
-    internal fun processNetworkSignalForTest(networkKey: String?, isLoss: Boolean) {
+    internal fun processNetworkSignalForTest(
+        networkKey: String?,
+        isLoss: Boolean,
+        initialOffline: Boolean = false,
+    ) {
+        if (initialOffline) {
+            synchronized(stateLock) {
+                baselineRecorded = true
+                lastNetworkKey = null
+                hadLossSinceChange = true
+            }
+            if (networkKey == null && !isLoss) return
+        }
         processNetworkSignal(networkKey, isLoss)
     }
 

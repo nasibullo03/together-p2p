@@ -84,6 +84,10 @@ data class AppSettings(
     val autostartEnabled: Boolean = false,
     val appLockEnabled: Boolean = false,
     val autoCheckUpdates: Boolean = true,
+    val movementHistoryEnabled: Boolean = true,
+    val historyRetentionHours: Int = 168,
+    val historyShareWithPartner: Boolean = true,
+    val themeMode: String = "SYSTEM",
 )
 
 @Serializable
@@ -210,10 +214,20 @@ class SecurePrefsStore(
 
     fun loadSettings(): AppSettings = readVault().settings
 
+    private var nextSeqCursor: Long = -1L
+    private var flushedSeqLimit: Long = -1L
+
     fun nextSeqId(): Long = synchronized(lock) {
-        val v = readVault()
-        val seq = v.nextSeqId
-        writeVault(v.copy(nextSeqId = seq + 1L))
+        if (nextSeqCursor <= 0L || nextSeqCursor >= flushedSeqLimit) {
+            val v = readVault()
+            val base = v.nextSeqId.coerceAtLeast(1L)
+            val newLimit = base + SEQ_BLOCK_SIZE
+            writeVault(v.copy(nextSeqId = newLimit))
+            nextSeqCursor = base
+            flushedSeqLimit = newLimit
+        }
+        val seq = nextSeqCursor
+        nextSeqCursor = seq + 1L
         seq
     }
 
@@ -230,8 +244,12 @@ class SecurePrefsStore(
     suspend fun wipeAll(db: AppDatabase?, appContext: Context = context) {
         runCatching { db?.partnerDao()?.clear() }
         runCatching { db?.outboxDao()?.clear() }
+        runCatching { db?.movementHistoryDao()?.clearAll() }
+        runCatching { db?.historySyncDao()?.clear() }
         runCatching { db?.close() }
         synchronized(lock) {
+            nextSeqCursor = -1L
+            flushedSeqLimit = -1L
             runCatching { appContext.deleteDatabase(AppDatabase.DB_NAME) }
             val dbFile = appContext.getDatabasePath(AppDatabase.DB_NAME)
             listOf(
@@ -249,9 +267,14 @@ class SecurePrefsStore(
             File(appContext.filesDir, "self_avatar.webp").delete()
             File(appContext.filesDir, "partner_avatar.webp").delete()
             File(appContext.filesDir, "hs_v3").deleteRecursively()
+            File(appContext.filesDir, "hs_client_auth").deleteRecursively()
             File(appContext.filesDir, "pt_state").deleteRecursively()
             runCatching { appContext.getDir("TorService", Context.MODE_PRIVATE).deleteRecursively() }
             runCatching { masterCipher.deleteKey() }
         }
+    }
+
+    private companion object {
+        const val SEQ_BLOCK_SIZE = 50L
     }
 }

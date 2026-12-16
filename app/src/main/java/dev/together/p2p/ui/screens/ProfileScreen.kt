@@ -37,9 +37,12 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,10 +78,16 @@ fun ProfileScreen(
         }
     }
 
-    val avatarBitmap = remember(profile.avatarPath, profile.avatarSha256) {
-        profile.avatarPath?.let { path ->
-            val f = File(path)
-            if (f.exists()) BitmapFactory.decodeFile(f.absolutePath) else null
+    val avatarBitmap by produceState<android.graphics.Bitmap?>(
+        initialValue = null,
+        profile.avatarPath,
+        profile.avatarSha256,
+    ) {
+        value = withContext(Dispatchers.IO) {
+            profile.avatarPath?.let { path ->
+                val f = File(path)
+                if (f.exists()) BitmapFactory.decodeFile(f.absolutePath) else null
+            }
         }
     }
 
@@ -122,9 +131,10 @@ fun ProfileScreen(
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center,
             ) {
-                if (avatarBitmap != null) {
+                val decodedAvatar = avatarBitmap
+                if (decodedAvatar != null) {
                     Image(
-                        bitmap = avatarBitmap.asImageBitmap(),
+                        bitmap = decodedAvatar.asImageBitmap(),
                         contentDescription = "Аватар",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),

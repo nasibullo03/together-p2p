@@ -60,7 +60,10 @@ class MainActivity : FragmentActivity() {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
             }
-            TogetherTheme(darkTheme = isSystemInDarkTheme()) {
+            TogetherTheme(
+                darkTheme = isSystemInDarkTheme(),
+                themeMode = uiState.settings.appSettings.themeMode,
+            ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     if (unlocked || !lockEnabled) {
                         AppNavHost(viewModel = viewModel, state = uiState)

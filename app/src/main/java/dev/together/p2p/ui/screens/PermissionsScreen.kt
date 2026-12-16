@@ -130,7 +130,7 @@ fun PermissionsScreen(
 
             PermissionItemCard(
                 title = "4. Датчик движения (экономия батареи)",
-                description = "Позволяет не держать сеть Tor активной, когда телефон лежит на месте, и просыпаться при движении.",
+                description = "Позволяет снижать частоту опроса GPS на месте для экономии заряда (Tor при этом остаётся на связи) и мгновенно просыпаться при движении.",
                 granted = permissions.activityRecognition,
                 buttonText = "Разрешить распознавание движения",
                 onActionClick = {

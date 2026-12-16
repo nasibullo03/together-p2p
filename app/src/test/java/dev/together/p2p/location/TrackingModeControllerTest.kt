@@ -16,24 +16,27 @@ class TrackingModeControllerTest {
         val moving = ctrl.evaluate(nowUtcMs = 60_000L)
         assertFalse(moving.isStationary)
         assertTrue(moving.torAwake)
-        assertEquals(60_000L, moving.locationPollIntervalMs)
-        assertEquals(50f, moving.minDistanceMeters)
+        assertEquals(15_000L, moving.locationPollIntervalMs)
+        assertEquals(15f, moving.minDistanceMeters)
 
-        // After 6 minutes without significant displacement -> enters stationary duty-cycle sleep
+        // After 6 minutes without significant displacement -> enters stationary GPS slowdown, Tor stays WARM!
         val stationary = ctrl.evaluate(nowUtcMs = 6 * 60_000L)
         assertTrue(stationary.isStationary)
-        assertFalse(stationary.torAwake)
-        assertTrue(stationary.checkInWindowIntervalMs in 300_000L..600_000L)
+        assertTrue("Warm Tor must remain awake when parked", stationary.torAwake)
+        assertEquals(TorCycleAction.STAY_AWAKE, stationary.cycleAction)
+        assertEquals(180_000L, stationary.locationPollIntervalMs)
+        assertEquals(60f, stationary.minDistanceMeters)
 
-        // When check-in timer arrives (after 7 min) -> wakes for check-in
+        // When Doze keepalive check-in window arrives -> still STAY_AWAKE (no Tor sleep)
         val wakeTick = ctrl.evaluate(nowUtcMs = 13 * 60_000L)
-        assertEquals(TorCycleAction.WAKE_CHECKIN, wakeTick.cycleAction)
+        assertEquals(TorCycleAction.STAY_AWAKE, wakeTick.cycleAction)
 
-        // Significant motion wakes immediately even if right after sleep
+        // Significant motion speeds GPS polling right back up
         ctrl.onSignificantMotion(nowUtcMs = 14 * 60_000L)
         val wokenByMotion = ctrl.evaluate(nowUtcMs = 14 * 60_000L)
         assertFalse(wokenByMotion.isStationary)
         assertTrue(wokenByMotion.torAwake)
+        assertEquals(15_000L, wokenByMotion.locationPollIntervalMs)
         assertEquals(TorCycleAction.STAY_AWAKE, wokenByMotion.cycleAction)
     }
 
@@ -44,8 +47,8 @@ class TrackingModeControllerTest {
 
         val live = ctrl.evaluate(nowUtcMs = 10 * 60_000L)
         assertTrue(live.torAwake)
-        assertTrue(live.locationPollIntervalMs in 5_000L..15_000L)
-        assertEquals(10f, live.minDistanceMeters)
+        assertTrue(live.locationPollIntervalMs in 4_000L..10_000L)
+        assertEquals(5f, live.minDistanceMeters)
         assertEquals(TorCycleAction.STAY_AWAKE, live.cycleAction)
     }
 

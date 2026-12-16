@@ -33,6 +33,8 @@ object OemAutostartNavigator {
                     "2. В Настройки → Батарея → Экономия заряда приложений выберите «Не ограничивать».",
                 candidateIntents = listOf(
                     componentIntent("com.transsion.phonemaster", "com.cyin.himgr.autostart.AutoStartActivity"),
+                    componentIntent("com.transsion.phonemaster", "com.transsion.phonemaster.AutoStartManagementActivity"),
+                    componentIntent("com.mediatek.duraspeed", "com.mediatek.duraspeed.MainActivity"),
                     componentIntent("com.transsion.batterylab", "com.transsion.batterylab.BatteryActivity"),
                     batterySettingsIntent(),
                 ),
@@ -43,6 +45,7 @@ object OemAutostartNavigator {
                     "2. В настройках приложения выберите Контроль активности → «Нет ограничений».",
                 candidateIntents = listOf(
                     componentIntent("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
+                    componentIntent("com.miui.powerkeeper", "com.miui.powerkeeper.ui.hiddenappsconfig.HiddenAppsContainerManagementActivity"),
                     batterySettingsIntent(),
                 ),
             )

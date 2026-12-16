@@ -1,6 +1,7 @@
 package dev.together.p2p.storage
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 @Entity(tableName = "partner_state")
@@ -16,6 +17,9 @@ data class PartnerStateEntity(
     val lastSeenUtcMs: Long,
     val avatarSha256: String?,
     val avatarPath: String?,
+    val speedMps: Float = 0f,
+    val bearingDeg: Float = 0f,
+    val activityState: String = "STILL",
 )
 
 @Entity(tableName = "outbox_queue")
@@ -45,3 +49,47 @@ data class OutboxEntity(
         return result
     }
 }
+
+object HistoryOwner {
+    const val SELF = "SELF"
+    const val PARTNER = "PARTNER"
+}
+
+object HistorySyncState {
+    const val LOCAL_ONLY = 0
+    const val PENDING_SYNC = 1
+    const val SYNCED = 2
+    const val RECEIVED = 3
+}
+
+@Entity(
+    tableName = "movement_points",
+    indices = [
+        Index(value = ["owner", "timestampUtcMs"]),
+        Index(value = ["owner", "syncState", "timestampUtcMs"]),
+        Index(value = ["owner", "timestampUtcMs", "sourceSeqId"], unique = true),
+    ],
+)
+data class MovementPointEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val owner: String,
+    val sourceSeqId: Long = 0,
+    val lat: Double,
+    val lng: Double,
+    val accuracyMeters: Float,
+    val speedMps: Float = 0f,
+    val bearingDeg: Float = 0f,
+    val activityState: String = "STILL",
+    val timestampUtcMs: Long,
+    val receivedAtUtcMs: Long,
+    val isGapBreak: Boolean = false,
+    val syncState: Int = HistorySyncState.PENDING_SYNC,
+)
+
+@Entity(tableName = "history_sync_state")
+data class HistorySyncStateEntity(
+    @PrimaryKey val id: Int = 1,
+    val ackedByPartnerUpToTsMs: Long = 0L,
+    val partnerLastSyncedTsMs: Long = 0L,
+    val lastPrunedAtMs: Long = 0L,
+)

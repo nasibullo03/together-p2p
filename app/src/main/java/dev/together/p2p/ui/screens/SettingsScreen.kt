@@ -22,6 +22,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -63,6 +64,7 @@ fun SettingsScreen(
     onDownloadUpdate: (GitHubReleaseInfo) -> Unit,
     onInstallReadyUpdate: () -> Unit,
     onOpenInstallSettings: () -> Unit,
+    onWipeHistory: () -> Unit,
     onWipeAllData: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -125,9 +127,9 @@ fun SettingsScreen(
                             .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Checkbox(
-                            checked = isSelected,
-                            onCheckedChange = { onSelectMapProvider(provider) },
+                        RadioButton(
+                            selected = isSelected,
+                            onClick = { onSelectMapProvider(provider) },
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -250,6 +252,69 @@ fun SettingsScreen(
                 }
             }
 
+            SectionCard(title = "История маршрутов (оффлайн + доотправка)") {
+                SwitchRow(
+                    title = "Записывать историю перемещений",
+                    subtitle = "Сохраняет сглаженный маршрут локально даже без интернета",
+                    checked = state.settings.appSettings.movementHistoryEnabled,
+                    onCheckedChange = { enabled ->
+                        onUpdateSettings { it.copy(movementHistoryEnabled = enabled) }
+                    },
+                )
+                SwitchRow(
+                    title = "Доотправлять пропущенный путь партнёру",
+                    subtitle = "Передаёт накопленные за оффлайн точки сразу после возврата связи",
+                    checked = state.settings.appSettings.historyShareWithPartner,
+                    onCheckedChange = { enabled ->
+                        onUpdateSettings { it.copy(historyShareWithPartner = enabled) }
+                    },
+                )
+                Text("Срок хранения истории:", style = MaterialTheme.typography.labelMedium)
+                listOf(24 to "24 часа", 168 to "7 дней", 720 to "30 дней").forEach { (hrs, lbl) ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onUpdateSettings { it.copy(historyRetentionHours = hrs) } }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = state.settings.appSettings.historyRetentionHours == hrs,
+                            onClick = { onUpdateSettings { it.copy(historyRetentionHours = hrs) } },
+                        )
+                        Text(lbl, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onWipeHistory,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Очистить историю маршрутов сейчас")
+                }
+            }
+
+            SectionCard(title = "Оформление") {
+                listOf(
+                    "SYSTEM" to "Как в системе",
+                    "LIGHT" to "Нежная светлая",
+                    "DARK" to "Бархатная тёмная",
+                ).forEach { (mode, label) ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onUpdateSettings { it.copy(themeMode = mode) } }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = state.settings.appSettings.themeMode == mode,
+                            onClick = { onUpdateSettings { it.copy(themeMode = mode) } },
+                        )
+                        Text(label, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+
             SectionCard(title = "Профиль, пара и защита входа") {
                 OutlinedButton(
                     onClick = { onNavigate(AppDestination.PROFILE) },
@@ -309,10 +374,16 @@ fun SettingsScreen(
                         ) {
                             Text("Скачать и установить ${up.release.tagName}")
                         }
-                        is UpdateState.Downloading -> Text(
-                            text = "Загрузка ${up.release.tagName}: ${up.progressPct}%",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+                        is UpdateState.Downloading -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Загрузка ${up.release.tagName}: ${up.progressPct}%",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            LinearProgressIndicator(
+                                progress = { up.progressPct / 100f },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                         is UpdateState.ReadyToInstall -> Button(
                             onClick = onInstallReadyUpdate,
                             modifier = Modifier.fillMaxWidth(),

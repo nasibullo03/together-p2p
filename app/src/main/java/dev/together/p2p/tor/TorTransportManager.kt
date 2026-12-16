@@ -24,20 +24,24 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import net.freehaven.tor.control.RawEventListener
 import net.freehaven.tor.control.TorControlConnection
 import org.torproject.jni.TorService
 import java.io.File
-import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicLong
 
 class TorTransportManager(
     private val context: Context,
     private val scope: CoroutineScope,
 ) {
     private val ptController = PluggableTransportController(context)
+    private val torMutex = Mutex()
+    private val lastCircBuiltAtMs = AtomicLong(0L)
 
     private val _status = MutableStateFlow(TorStatus.STOPPED)
     val status: StateFlow<TorStatus> = _status.asStateFlow()
@@ -48,17 +52,21 @@ class TorTransportManager(
     private val _lastTorDiagnostic = MutableStateFlow<String?>(null)
     val lastTorDiagnostic: StateFlow<String?> = _lastTorDiagnostic.asStateFlow()
 
-    private val _incomingSockets = MutableSharedFlow<Socket>(extraBufferCapacity = 8)
+    private val _incomingSockets = MutableSharedFlow<Socket>(extraBufferCapacity = 16)
     val incomingSockets: SharedFlow<Socket> = _incomingSockets.asSharedFlow()
 
     @Volatile private var torService: TorService? = null
     @Volatile private var bound = false
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var isSleeping = false
+    @Volatile private var stoppedExplicitly = false
     private var acceptJob: Job? = null
     private var bootstrapJob: Job? = null
+    private var recoveryJob: Job? = null
     private var startedConfigFingerprint: String? = null
+    private var bridgeSignature: String? = null
     private var listeningControlConnection: TorControlConnection? = null
+    @Volatile private var lastWorkingStep: TransportStep? = null
 
     private var currentIdentity: IdentityKeys? = null
     private var currentPairConfig: PairConfig? = null
@@ -71,17 +79,25 @@ class TorTransportManager(
     private var currentCustomBridges: List<String> = emptyList()
 
     private val rawControlListener = RawEventListener { keyword, data ->
-        if (keyword == "WARN" || keyword == "ERR") {
-            Log.w(TAG, "Tor [$keyword]: $data")
-            _lastTorDiagnostic.value = "$keyword: ${data.take(120)}"
-        } else if (keyword == "HS_DESC") {
-            val parts = data.trim().split(Regex("\\s+"))
-            val action = parts.getOrNull(0).orEmpty()
-            val addrPrefix = parts.getOrNull(1)?.take(6).orEmpty()
-            val detail = parts.drop(2).joinToString(" ").take(80)
-            Log.w(TAG, "Tor HS_DESC: $action ${addrPrefix}... $detail")
-            if (action == "FAILED") {
-                _lastTorDiagnostic.value = "HS_DESC $action (${addrPrefix}...): $detail"
+        when (keyword) {
+            "WARN", "ERR" -> {
+                Log.w(TAG, "Tor [$keyword]: $data")
+                _lastTorDiagnostic.value = "$keyword: ${data.take(120)}"
+            }
+            "CIRC" -> {
+                if ("BUILT" in data) {
+                    lastCircBuiltAtMs.set(System.currentTimeMillis())
+                }
+            }
+            "HS_DESC" -> {
+                val parts = data.trim().split(Regex("\\s+"))
+                val action = parts.getOrNull(0).orEmpty()
+                val addrPrefix = parts.getOrNull(1)?.take(6).orEmpty()
+                val detail = parts.drop(2).joinToString(" ").take(80)
+                Log.w(TAG, "Tor HS_DESC: $action ${addrPrefix}... $detail")
+                if (action == "FAILED") {
+                    _lastTorDiagnostic.value = "HS_DESC $action (${addrPrefix}...): $detail"
+                }
             }
         }
     }
@@ -90,6 +106,7 @@ class TorTransportManager(
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as? TorService.LocalBinder ?: return
             torService = binder.service
+            recoveryJob?.cancel()
             scope.launch(Dispatchers.IO) {
                 configureAndBootstrap()
             }
@@ -97,10 +114,12 @@ class TorTransportManager(
 
         override fun onServiceDisconnected(name: ComponentName?) {
             torService = null
+            bound = false
             listeningControlConnection = null
             _socksPort.value = null
-            if (_status.value != TorStatus.STOPPED && _status.value != TorStatus.SLEEPING) {
+            if (!stoppedExplicitly && _status.value != TorStatus.STOPPED && _status.value != TorStatus.SLEEPING) {
                 _status.value = TorStatus.ERROR
+                scheduleErrorRecovery()
             }
         }
     }
@@ -113,25 +132,21 @@ class TorTransportManager(
         bridgeMode: StoredBridgeMode,
         customBridges: List<String>,
     ) {
-        val nextFp = buildString {
-            append(selfIdentity.ed25519PrivateSeed.contentHashCode())
-            append('|')
-            append(pairConfig?.partnerOnionAddress.orEmpty())
-            append('|')
-            append(onionRotationEnabled)
-            append('|')
-            append(bridgeMode.name)
-            append('|')
-            append(customBridges.map { it.trim() }.filter { it.isNotEmpty() }.joinToString(";"))
-        }
+        val nextBridgeSig = "${bridgeMode.name}|${customBridges.map { it.trim() }.filter { it.isNotEmpty() }.joinToString(";")}"
+        val nextFp = "${selfIdentity.ed25519PrivateSeed.contentHashCode()}|${pairConfig?.partnerOnionAddress.orEmpty()}|$onionRotationEnabled|$nextBridgeSig"
         val activeState = _status.value == TorStatus.BOOTSTRAPPING ||
             _status.value == TorStatus.CONNECTED_DIRECT ||
             _status.value == TorStatus.CONNECTED_SNOWFLAKE ||
             _status.value == TorStatus.CONNECTED_OBFS4
-        if (bound && startedConfigFingerprint == nextFp && activeState && !isSleeping) {
+        if (bound && torService != null && startedConfigFingerprint == nextFp && activeState && !isSleeping) {
             return
         }
 
+        if (bridgeSignature != nextBridgeSig) {
+            lastWorkingStep = null
+            bridgeSignature = nextBridgeSig
+        }
+        stoppedExplicitly = false
         currentIdentity = selfIdentity
         currentPairConfig = pairConfig
         currentClientAuth = selfClientAuth
@@ -145,14 +160,14 @@ class TorTransportManager(
         rebuildPlanAndDirs(nowUtcMs = System.currentTimeMillis())
         writeBaseTorrc(bridgeMode, customBridges)
 
-        if (!bound) {
+        if (!bound || torService == null) {
             _status.value = TorStatus.BOOTSTRAPPING
             val intent = Intent(context, TorService::class.java).apply {
                 action = TorService.ACTION_START
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
             bound = context.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
-        } else if (torService != null) {
+        } else {
             _status.value = TorStatus.BOOTSTRAPPING
             scope.launch(Dispatchers.IO) {
                 configureAndBootstrap(forceReload = true)
@@ -161,9 +176,12 @@ class TorTransportManager(
     }
 
     fun stop() {
+        stoppedExplicitly = true
         isSleeping = false
         startedConfigFingerprint = null
         listeningControlConnection = null
+        lastWorkingStep = null
+        recoveryJob?.cancel()
         bootstrapJob?.cancel()
         acceptJob?.cancel()
         runCatching { serverSocket?.close() }
@@ -181,50 +199,101 @@ class TorTransportManager(
     }
 
     suspend fun sleepNetwork() = withContext(Dispatchers.IO) {
-        isSleeping = true
-        bootstrapJob?.cancel()
-        val ctrl = torService?.torControlConnection ?: run {
+        torMutex.withLock {
+            isSleeping = true
+            recoveryJob?.cancel()
+            bootstrapJob?.cancel()
+            val ctrl = torService?.torControlConnection ?: run {
+                _status.value = TorStatus.SLEEPING
+                return@withContext
+            }
+            runCatching {
+                ctrl.setConf("DisableNetwork", "1")
+                ptController.stopAll()
+            }
             _status.value = TorStatus.SLEEPING
-            return@withContext
         }
-        runCatching {
-            ctrl.setConf("DisableNetwork", "1")
-            ptController.stopAll()
-        }
-        _status.value = TorStatus.SLEEPING
     }
 
     suspend fun wakeNetwork() = withContext(Dispatchers.IO) {
-        isSleeping = false
-        val ctrl = torService?.torControlConnection ?: return@withContext
-        _status.value = TorStatus.BOOTSTRAPPING
-        val reloaded = refreshHiddenServicesIfEpochChanged(ctrl)
-        if (!reloaded) {
-            registerPartnerClientAuth(ctrl)
+        val id = currentIdentity
+        val ca = currentClientAuth
+        if (id != null && ca != null && (!bound || torService == null)) {
+            start(
+                selfIdentity = id,
+                selfClientAuth = ca,
+                pairConfig = currentPairConfig,
+                onionRotationEnabled = currentOnionRotation,
+                bridgeMode = currentBridgeMode,
+                customBridges = currentCustomBridges,
+            )
+            return@withContext
         }
-        applyTransportStep(ctrl, selectInitialStep())
-        runCatching { ctrl.setConf("DisableNetwork", "0") }
-        refreshSocksPort(ctrl)
-        monitorBootstrap(ctrl, requireFreshCircuit = true)
+        torMutex.withLock {
+            isSleeping = false
+            recoveryJob?.cancel()
+            val ctrl = torService?.torControlConnection ?: return@withContext
+            _status.value = TorStatus.BOOTSTRAPPING
+            val reloaded = refreshHiddenServicesIfEpochChanged(ctrl)
+            if (!reloaded) {
+                registerPartnerClientAuth(ctrl)
+            }
+            val resumeStep = selectResumeStep()
+            applyTransportStep(ctrl, resumeStep)
+            runCatching {
+                ctrl.setConf("DisableNetwork", "0")
+                ctrl.signal("ACTIVE")
+            }
+            refreshSocksPort(ctrl)
+            monitorBootstrap(ctrl, requireFreshCircuit = true, initialStep = resumeStep)
+        }
+    }
+
+    suspend fun forceWakeActiveSignal() = withContext(Dispatchers.IO) {
+        val ctrl = torService?.torControlConnection ?: return@withContext
+        runCatching {
+            if (!isSleeping) {
+                ctrl.setConf("DisableNetwork", "0")
+            }
+            ctrl.signal("ACTIVE")
+        }
     }
 
     suspend fun onNetworkChanged() = withContext(Dispatchers.IO) {
         if (isSleeping || _status.value == TorStatus.SLEEPING || _status.value == TorStatus.STOPPED) {
             return@withContext
         }
-        val ctrl = torService?.torControlConnection ?: return@withContext
-        runCatching {
-            _status.value = TorStatus.BOOTSTRAPPING
-            ctrl.setConf("DisableNetwork", "1")
-            ptController.stopAll()
-            delay(250L)
-            applyTransportStep(ctrl, selectInitialStep())
-            ctrl.setConf("DisableNetwork", "0")
-            registerPartnerClientAuth(ctrl)
-            ctrl.signal("NEWNYM")
+        val id = currentIdentity
+        val ca = currentClientAuth
+        if (id != null && ca != null && (!bound || torService == null)) {
+            start(
+                selfIdentity = id,
+                selfClientAuth = ca,
+                pairConfig = currentPairConfig,
+                onionRotationEnabled = currentOnionRotation,
+                bridgeMode = currentBridgeMode,
+                customBridges = currentCustomBridges,
+            )
+            return@withContext
         }
-        refreshSocksPort(ctrl)
-        monitorBootstrap(ctrl, requireFreshCircuit = true)
+        torMutex.withLock {
+            recoveryJob?.cancel()
+            val ctrl = torService?.torControlConnection ?: return@withContext
+            _status.value = TorStatus.BOOTSTRAPPING
+            val resumeStep = selectResumeStep()
+            runCatching {
+                ctrl.setConf("DisableNetwork", "1")
+                ptController.stopAll()
+                delay(300L)
+                applyTransportStep(ctrl, resumeStep)
+                ctrl.setConf("DisableNetwork", "0")
+                ctrl.signal("ACTIVE")
+                registerPartnerClientAuth(ctrl)
+                ctrl.signal("NEWNYM")
+            }
+            refreshSocksPort(ctrl)
+            monitorBootstrap(ctrl, requireFreshCircuit = true, initialStep = resumeStep)
+        }
     }
 
     suspend fun rotateExitCircuit() = withContext(Dispatchers.IO) {
@@ -233,8 +302,10 @@ class TorTransportManager(
 
     suspend fun ensureEpochUpToDate() = withContext(Dispatchers.IO) {
         if (isSleeping || _status.value == TorStatus.STOPPED) return@withContext
-        val ctrl = torService?.torControlConnection ?: return@withContext
-        refreshHiddenServicesIfEpochChanged(ctrl)
+        torMutex.withLock {
+            val ctrl = torService?.torControlConnection ?: return@withContext
+            refreshHiddenServicesIfEpochChanged(ctrl)
+        }
     }
 
     fun dialPartner(onionAddress: String, port: Int = 80, connectTimeoutMs: Int = 25_000): Socket {
@@ -248,7 +319,7 @@ class TorTransportManager(
             targetPort = port,
             timeoutMs = connectTimeoutMs,
         )
-        socket.soTimeout = 30_000
+        socket.soTimeout = SESSION_IDLE_READ_TIMEOUT_MS
         return socket
     }
 
@@ -268,6 +339,32 @@ class TorTransportManager(
     internal fun ensureAndGetLocalServerHostForTest(): String? {
         ensureServerSocket()
         return serverSocket?.inetAddress?.hostAddress
+    }
+
+    private fun scheduleErrorRecovery() {
+        if (stoppedExplicitly || isSleeping) return
+        if (recoveryJob?.isActive == true) return
+        recoveryJob = scope.launch(Dispatchers.IO) {
+            delay(15_000L)
+            if (isActive && !stoppedExplicitly && !isSleeping && _status.value == TorStatus.ERROR) {
+                val id = currentIdentity
+                val ca = currentClientAuth
+                if (id != null && ca != null) {
+                    if (bound && torService?.torControlConnection != null) {
+                        onNetworkChanged()
+                    } else {
+                        start(
+                            selfIdentity = id,
+                            selfClientAuth = ca,
+                            pairConfig = currentPairConfig,
+                            onionRotationEnabled = currentOnionRotation,
+                            bridgeMode = currentBridgeMode,
+                            customBridges = currentCustomBridges,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private fun rebuildPlanAndDirs(nowUtcMs: Long) {
@@ -339,6 +436,7 @@ class TorTransportManager(
         val sb = StringBuilder()
         sb.appendLine("SOCKSPort auto ExtendedErrors")
         sb.appendLine("AvoidDiskWrites 1")
+        sb.appendLine("DormantCanceledByStartup 1")
         sb.appendLine("DisableNetwork ${if (isSleeping) 1 else 0}")
         val clientAuthDir = File(context.filesDir, "hs_client_auth").apply { mkdirs() }
         TorFilePermissions.restrictOwnerOnly(clientAuthDir, isDir = true)
@@ -360,9 +458,15 @@ class TorTransportManager(
             }
         }
 
-        val initial = TorBootstrapCascadePolicy.selectTransport(mode, 0L, customBridges = customBridges)
+        val initial = TorBootstrapCascadePolicy.selectResumeTransport(
+            mode = mode,
+            lastWorkingStep = lastWorkingStep,
+            customBridges = customBridges,
+        )
         if (initial !is TransportStep.DIRECT) {
-            buildBridgeConfigLines(initial).forEach { sb.appendLine(it) }
+            runCatching { buildBridgeConfigLinesOrThrow(initial) }
+                .getOrNull()
+                ?.forEach { sb.appendLine(it) }
         }
         torrcFile.writeText(sb.toString(), Charsets.UTF_8)
     }
@@ -374,28 +478,32 @@ class TorTransportManager(
             delay(200L)
             attempts++
         }
-        val ctrl = svc.torControlConnection ?: run {
-            _status.value = TorStatus.ERROR
-            _lastTorDiagnostic.value = "Tor ControlConnection timeout"
-            return
-        }
+        torMutex.withLock {
+            val ctrl = svc.torControlConnection ?: run {
+                _status.value = TorStatus.ERROR
+                _lastTorDiagnostic.value = "Tor ControlConnection timeout"
+                scheduleErrorRecovery()
+                return
+            }
 
-        attachDiagnosticsListener(ctrl)
-        refreshSocksPort(ctrl)
-
-        if (forceReload) {
-            runCatching { ctrl.signal("RELOAD") }
-                .onFailure { Log.w(TAG, "Tor RELOAD failed: ${it.message}") }
+            attachDiagnosticsListener(ctrl)
             refreshSocksPort(ctrl)
+
+            if (forceReload) {
+                runCatching { ctrl.signal("RELOAD") }
+                    .onFailure { Log.w(TAG, "Tor RELOAD failed: ${it.message}") }
+                refreshSocksPort(ctrl)
+            }
+            registerPartnerClientAuth(ctrl)
+            Log.w(
+                TAG,
+                "Tor control ready: base=${currentBaseSpec?.onionAddress?.take(6)}... targets=${currentPlan?.partnerAddresses?.size ?: 0} localPort=${serverSocket?.localPort}",
+            )
+            val step = selectResumeStep()
+            applyTransportStep(ctrl, step)
+            runCatching { ctrl.signal("ACTIVE") }
+            monitorBootstrap(ctrl, requireFreshCircuit = false, initialStep = step)
         }
-        registerPartnerClientAuth(ctrl)
-        Log.w(
-            TAG,
-            "Tor control ready: base=${currentBaseSpec?.onionAddress?.take(6)}... targets=${currentPlan?.partnerAddresses?.size ?: 0} localPort=${serverSocket?.localPort}",
-        )
-        val step = selectInitialStep()
-        applyTransportStep(ctrl, step)
-        monitorBootstrap(ctrl, requireFreshCircuit = false)
     }
 
     private fun attachDiagnosticsListener(ctrl: TorControlConnection) {
@@ -436,40 +544,37 @@ class TorTransportManager(
         }
     }
 
-    private fun selectInitialStep(): TransportStep =
-        TorBootstrapCascadePolicy.selectTransport(
+    private fun selectResumeStep(): TransportStep =
+        TorBootstrapCascadePolicy.selectResumeTransport(
             mode = currentBridgeMode,
-            directElapsedMs = 0L,
+            lastWorkingStep = lastWorkingStep,
             customBridges = currentCustomBridges,
         )
 
-    internal fun buildBridgeConfigLines(step: TransportStep): List<String> = when (step) {
+    private fun buildBridgeConfigLinesOrThrow(step: TransportStep): List<String> = when (step) {
         TransportStep.DIRECT -> listOf("UseBridges 0")
         TransportStep.SNOWFLAKE -> {
             val ep = ptController.startTransport(IPtProxy.Snowflake)
-            if (ep != null) {
-                listOf(
-                    "UseBridges 1",
-                    "ClientTransportPlugin snowflake socks5 ${ep.first}:${ep.second}",
-                    "Bridge ${BuiltInBridges.SNOWFLAKE_BRIDGE_LINE}",
-                )
-            } else {
-                listOf("UseBridges 0")
-            }
+                ?: error("Snowflake transport failed to bind SOCKS endpoint")
+            listOf(
+                "UseBridges 1",
+                "ClientTransportPlugin snowflake socks5 ${ep.first}:${ep.second}",
+                "Bridge ${BuiltInBridges.SNOWFLAKE_BRIDGE_LINE}",
+            )
         }
         is TransportStep.OBFS4 -> {
             val ep = ptController.startTransport(IPtProxy.Obfs4)
-            if (ep != null) {
-                buildList {
-                    add("UseBridges 1")
-                    add("ClientTransportPlugin obfs4 socks5 ${ep.first}:${ep.second}")
-                    step.bridgeLines.forEach { add("Bridge $it") }
-                }
-            } else {
-                listOf("UseBridges 0")
+                ?: error("obfs4 transport failed to bind SOCKS endpoint")
+            buildList {
+                add("UseBridges 1")
+                add("ClientTransportPlugin obfs4 socks5 ${ep.first}:${ep.second}")
+                step.bridgeLines.forEach { add("Bridge $it") }
             }
         }
     }
+
+    internal fun buildBridgeConfigLines(step: TransportStep): List<String> =
+        runCatching { buildBridgeConfigLinesOrThrow(step) }.getOrElse { listOf("UseBridges 0") }
 
     internal fun applyTransportStepWithLines(ctrl: TorControlConnection, lines: List<String>): Result<Unit> =
         runCatching {
@@ -478,16 +583,28 @@ class TorTransportManager(
             ctrl.setConf(lines)
         }
 
-    private fun applyTransportStep(ctrl: TorControlConnection, step: TransportStep) {
-        val lines = buildBridgeConfigLines(step)
-        applyTransportStepWithLines(ctrl, lines)
+    private fun applyTransportStep(ctrl: TorControlConnection, step: TransportStep): Boolean {
+        val result = runCatching {
+            val lines = buildBridgeConfigLinesOrThrow(step)
+            applyTransportStepWithLines(ctrl, lines).getOrThrow()
+        }
+        result.onFailure { err ->
+            Log.w(TAG, "applyTransportStep($step) failed: ${err.message}")
+            _lastTorDiagnostic.value = "Bridge config error: ${err.message}"
+        }
+        return result.isSuccess
     }
 
-    private fun monitorBootstrap(ctrl: TorControlConnection, requireFreshCircuit: Boolean) {
+    private fun monitorBootstrap(
+        ctrl: TorControlConnection,
+        requireFreshCircuit: Boolean,
+        initialStep: TransportStep,
+    ) {
         bootstrapJob?.cancel()
         bootstrapJob = scope.launch(Dispatchers.IO) {
             val startedAt = System.currentTimeMillis()
-            var switchedToBridge = false
+            var activeStep = initialStep
+            var switchedToBridge = initialStep !is TransportStep.DIRECT
             while (isActive && !isSleeping) {
                 val info = runCatching { ctrl.getInfo("status/bootstrap-phase") }.getOrNull().orEmpty()
                 refreshSocksPort(ctrl)
@@ -499,23 +616,16 @@ class TorTransportManager(
                     } else {
                         val liveness = runCatching { ctrl.getInfo("network-liveness") }.getOrNull().orEmpty()
                         val circuits = runCatching { ctrl.getInfo("circuit-status") }.getOrNull().orEmpty()
-                        ("up" in liveness.lowercase() && "BUILT" in circuits) || elapsed >= 4_000L
+                        val freshBuilt = lastCircBuiltAtMs.get() >= startedAt
+                        "up" in liveness.lowercase() && (freshBuilt || ("BUILT" in circuits && elapsed >= 15_000L))
                     }
                 } else {
                     false
                 }
 
                 if (ready) {
-                    val step = if (switchedToBridge) {
-                        TorBootstrapCascadePolicy.selectTransport(
-                            currentBridgeMode,
-                            TorBootstrapCascadePolicy.DEFAULT_DIRECT_TIMEOUT_MS + 1L,
-                            customBridges = currentCustomBridges,
-                        )
-                    } else {
-                        selectInitialStep()
-                    }
-                    _status.value = when (step) {
+                    lastWorkingStep = activeStep
+                    _status.value = when (activeStep) {
                         TransportStep.DIRECT -> TorStatus.CONNECTED_DIRECT
                         TransportStep.SNOWFLAKE -> TorStatus.CONNECTED_SNOWFLAKE
                         is TransportStep.OBFS4 -> TorStatus.CONNECTED_OBFS4
@@ -526,17 +636,20 @@ class TorTransportManager(
                 if (!switchedToBridge && currentBridgeMode == StoredBridgeMode.AUTO &&
                     elapsed > TorBootstrapCascadePolicy.DEFAULT_DIRECT_TIMEOUT_MS
                 ) {
-                    switchedToBridge = true
                     val next = TorBootstrapCascadePolicy.selectTransport(
                         mode = StoredBridgeMode.AUTO,
                         directElapsedMs = elapsed,
                         customBridges = currentCustomBridges,
                     )
-                    applyTransportStep(ctrl, next)
+                    if (applyTransportStep(ctrl, next)) {
+                        activeStep = next
+                        switchedToBridge = true
+                    }
                 }
 
                 if (elapsed > 90_000L) {
                     _status.value = TorStatus.ERROR
+                    scheduleErrorRecovery()
                     return@launch
                 }
                 delay(1_000L)
@@ -546,6 +659,7 @@ class TorTransportManager(
 
     companion object {
         private const val TAG = "TorTransportManager"
+        const val SESSION_IDLE_READ_TIMEOUT_MS = 120_000
         private val LISTENER_PORT_REGEX = Regex(""":(\d+)\b""")
 
         internal fun parseSocksPortFromGetInfo(raw: String?): Int? {

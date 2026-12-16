@@ -44,6 +44,7 @@ sealed interface PeerMessage {
         val activityState: ActivityState,
         val timestampUtcMs: Long,
         val isPaused: Boolean,
+        val protocolCaps: Int = 0,
     ) : PeerMessage
 
     @Serializable
@@ -54,6 +55,7 @@ sealed interface PeerMessage {
         val chunkIndex: Int,
         val totalChunks: Int,
         val avatarChunk: ByteArray,
+        val protocolCaps: Int = 0,
     ) : PeerMessage {
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
@@ -63,7 +65,8 @@ sealed interface PeerMessage {
                 avatarSha256 == other.avatarSha256 &&
                 chunkIndex == other.chunkIndex &&
                 totalChunks == other.totalChunks &&
-                avatarChunk.contentEquals(other.avatarChunk)
+                avatarChunk.contentEquals(other.avatarChunk) &&
+                protocolCaps == other.protocolCaps
         }
 
         override fun hashCode(): Int {
@@ -73,6 +76,7 @@ sealed interface PeerMessage {
             result = 31 * result + chunkIndex
             result = 31 * result + totalChunks
             result = 31 * result + avatarChunk.contentHashCode()
+            result = 31 * result + protocolCaps
             return result
         }
     }
@@ -82,6 +86,7 @@ sealed interface PeerMessage {
         val seqId: Long,
         val pulseType: PulseType,
         val timestampUtcMs: Long,
+        val protocolCaps: Int = 0,
     ) : PeerMessage
 
     @Serializable
@@ -89,7 +94,82 @@ sealed interface PeerMessage {
         val ackSeqId: Long,
     ) : PeerMessage
 
+    @Serializable
+    data class HeartbeatPacket(
+        val seqId: Long,
+        val timestampUtcMs: Long,
+    ) : PeerMessage
+
+    @Serializable
+    data class PresenceProbePacket(
+        val probeId: Long,
+        val timestampUtcMs: Long,
+    ) : PeerMessage
+
+    @Serializable
+    data class PresencePongPacket(
+        val probeId: Long,
+        val clientTimestampMs: Long,
+        val responderTimestampMs: Long,
+        val displayName: String,
+        val avatarSha256: String?,
+        val batteryPct: Int?,
+        val isCharging: Boolean,
+        val activityState: ActivityState,
+        val isPaused: Boolean,
+    ) : PeerMessage
+
+    @Serializable
+    data class ProfileRequestPacket(
+        val requestedSha256: String? = null,
+    ) : PeerMessage
+
+    @Serializable
+    data class HistorySyncCursor(
+        val afterTimestampUtcMs: Long,
+        val windowHours: Int,
+    ) : PeerMessage
+
+    @Serializable
+    data class HistoryBatchPacket(
+        val batchId: Long,
+        val baseLatE6: Int,
+        val baseLngE6: Int,
+        val baseTsMs: Long,
+        val count: Int,
+        val packedDeltas: ByteArray,
+    ) : PeerMessage {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is HistoryBatchPacket) return false
+            return batchId == other.batchId &&
+                baseLatE6 == other.baseLatE6 &&
+                baseLngE6 == other.baseLngE6 &&
+                baseTsMs == other.baseTsMs &&
+                count == other.count &&
+                packedDeltas.contentEquals(other.packedDeltas)
+        }
+
+        override fun hashCode(): Int {
+            var result = batchId.hashCode()
+            result = 31 * result + baseLatE6
+            result = 31 * result + baseLngE6
+            result = 31 * result + baseTsMs.hashCode()
+            result = 31 * result + count
+            result = 31 * result + packedDeltas.contentHashCode()
+            return result
+        }
+    }
+
+    @Serializable
+    data class HistoryBatchAck(
+        val batchId: Long,
+        val upToTimestampMs: Long,
+    ) : PeerMessage
+
     companion object {
+        const val CAP_V2_FEATURES = 1 shl 0
+
         @OptIn(ExperimentalSerializationApi::class)
         private val cbor = Cbor { ignoreUnknownKeys = true }
 

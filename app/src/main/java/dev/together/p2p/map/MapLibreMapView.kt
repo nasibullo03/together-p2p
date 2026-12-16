@@ -1,6 +1,8 @@
 package dev.together.p2p.map
 
-import android.graphics.Color
+import android.graphics.PointF
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -8,20 +10,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import dev.together.p2p.tor.Socks5Connector
-import okhttp3.Dispatcher
-import okhttp3.Dns
-import okhttp3.MediaType.Companion.toMediaType
+import dev.together.p2p.location.GeoMath
 import okhttp3.OkHttpClient
-import okhttp3.Protocol
 import okhttp3.Response
-import okhttp3.ResponseBody.Companion.toResponseBody
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
@@ -30,23 +29,37 @@ import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import org.maplibre.android.module.http.HttpRequestUtil
-import org.maplibre.android.offline.OfflineManager
 import org.maplibre.android.style.expressions.Expression
 import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.LineLayer
+import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
+import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
-import java.io.IOException
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
-import java.net.Socket
-import java.net.SocketAddress
 import java.util.concurrent.TimeUnit
-import javax.net.SocketFactory
+import kotlin.math.abs
+
+private const val SRC_HISTORY_SELF = "history-self-src"
+private const val SRC_HISTORY_PARTNER = "history-partner-src"
+private const val SRC_REPLAY = "history-replay-src"
+private const val SRC_CONNECT_ARC = "connect-arc-src"
+private const val SRC_DISTANCE_PILL = "distance-pill-src"
+private const val SRC_TOGETHER_HALO = "together-halo-src"
+private const val SRC_AVATARS = "avatar-pins-src"
+
+private const val LAYER_HISTORY_SELF = "history-self-layer"
+private const val LAYER_HISTORY_PARTNER = "history-partner-layer"
+private const val LAYER_REPLAY = "history-replay-layer"
+private const val LAYER_CONNECT_ARC = "connect-arc-layer"
+private const val LAYER_DISTANCE_PILL = "distance-pill-layer"
+private const val LAYER_TOGETHER_HALO = "together-halo-layer"
+private const val LAYER_AVATARS = "avatar-pins-layer"
 
 @Composable
 fun MapLibreMapView(
@@ -60,38 +73,79 @@ fun MapLibreMapView(
     cameraTrigger: Int,
     onTileBlockedOverTor: (TileFallbackAction.ShowTorBlockedBanner) -> Unit,
     modifier: Modifier = Modifier,
+    historyOverlay: HistoryRouteOverlay = HistoryRouteOverlay(),
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val density = LocalDensity.current.density
 
-    var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
-    val mapView = remember(context) {
-        // MapLibre.getInstance MUST run synchronously before constructing MapView(context)
+    val bitmapRenderer = remember(density) { MapMarkerBitmapRenderer(density) }
+
+    val mapView = remember {
         MapLibre.getInstance(context.applicationContext)
-        runCatching {
-            OfflineManager.getInstance(context.applicationContext)
-                .setMaximumAmbientCacheSize(MapTilePolicy.OPENFREEMAP_MAX_BYTES, null)
-        }
-        HttpRequestUtil.setOkHttpClient(
-            buildMapTilesHttpClient(
-                tilesOverTor = tilesOverTor,
-                torSocksPort = torSocksPort,
-                onTileBlockedOverTor = onTileBlockedOverTor,
-            )
-        )
         MapView(context).apply { onCreate(null) }
     }
+    var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
+    var styleReady by remember { mutableStateOf(false) }
+    var initialCameraFramed by remember { mutableStateOf(false) }
 
-    LaunchedEffect(tilesOverTor, torSocksPort) {
-        HttpRequestUtil.setOkHttpClient(
-            buildMapTilesHttpClient(
-                tilesOverTor = tilesOverTor,
-                torSocksPort = torSocksPort,
-                onTileBlockedOverTor = onTileBlockedOverTor,
+    // Smoothed 60fps interpolated positions for both people
+    var animSelfLatLng by remember { mutableStateOf<LatLngPair?>(null) }
+    var animPartnerLatLng by remember { mutableStateOf<LatLngPair?>(null) }
+
+    LaunchedEffect(selfMarker?.lat, selfMarker?.lng) {
+        if (selfMarker == null) {
+            animSelfLatLng = null
+            return@LaunchedEffect
+        }
+        val target = LatLngPair(selfMarker.lat, selfMarker.lng)
+        val start = animSelfLatLng
+        if (start == null || GeoMath.distanceMeters(start.lat, start.lng, target.lat, target.lng) > 5_000.0) {
+            animSelfLatLng = target
+            return@LaunchedEffect
+        }
+        val durationNs = 600_000_000L
+        val t0 = withFrameNanos { it }
+        while (true) {
+            val fraction = withFrameNanos { now ->
+                ((now - t0).toFloat() / durationNs).coerceIn(0f, 1f)
+            }
+            val eased = 1f - (1f - fraction) * (1f - fraction) * (1f - fraction)
+            animSelfLatLng = LatLngPair(
+                lat = start.lat + (target.lat - start.lat) * eased,
+                lng = start.lng + (target.lng - start.lng) * eased,
             )
-        )
+            if (fraction >= 1f) break
+        }
     }
 
+    LaunchedEffect(partnerMarker?.lat, partnerMarker?.lng) {
+        if (partnerMarker == null) {
+            animPartnerLatLng = null
+            return@LaunchedEffect
+        }
+        val target = LatLngPair(partnerMarker.lat, partnerMarker.lng)
+        val start = animPartnerLatLng
+        if (start == null || GeoMath.distanceMeters(start.lat, start.lng, target.lat, target.lng) > 5_000.0) {
+            animPartnerLatLng = target
+            return@LaunchedEffect
+        }
+        val durationNs = 650_000_000L
+        val t0 = withFrameNanos { it }
+        while (true) {
+            val fraction = withFrameNanos { now ->
+                ((now - t0).toFloat() / durationNs).coerceIn(0f, 1f)
+            }
+            val eased = 1f - (1f - fraction) * (1f - fraction) * (1f - fraction)
+            animPartnerLatLng = LatLngPair(
+                lat = start.lat + (target.lat - start.lat) * eased,
+                lng = start.lng + (target.lng - start.lng) * eased,
+            )
+            if (fraction >= 1f) break
+        }
+    }
+
+    // Lifecycle synchronization for native MapView
     DisposableEffect(lifecycleOwner, mapView) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -99,43 +153,88 @@ fun MapLibreMapView(
                 Lifecycle.Event.ON_RESUME -> mapView.onResume()
                 Lifecycle.Event.ON_PAUSE -> mapView.onPause()
                 Lifecycle.Event.ON_STOP -> mapView.onStop()
-                Lifecycle.Event.ON_DESTROY -> mapView.onDestroy()
+                Lifecycle.Event.ON_DESTROY -> {
+                    bitmapRenderer.clear()
+                    mapView.onDestroy()
+                }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            runCatching { mapView.onPause() }
-            runCatching { mapView.onStop() }
-            runCatching { mapView.onDestroy() }
-        }
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(mapLibreMap, provider, customStyleUrl) {
+    // Reload HTTP proxy & style cleanly whenever map provider, custom URL, or Tor SOCKS port changes
+    val resolvedStyle = remember(provider, customStyleUrl) {
+        MapTilePolicy.resolveStyleSource(provider, customStyleUrl)
+    }
+    LaunchedEffect(tilesOverTor, torSocksPort) {
+        HttpRequestUtil.setOkHttpClient(buildMapTilesHttpClient(tilesOverTor, torSocksPort, onTileBlockedOverTor))
+    }
+    LaunchedEffect(mapLibreMap, resolvedStyle, tilesOverTor, torSocksPort) {
         val map = mapLibreMap ?: return@LaunchedEffect
-        val resolved = MapTilePolicy.resolveStyleSource(provider, customStyleUrl)
-        val builder = when (resolved) {
-            is ResolvedMapStyle.Uri -> Style.Builder().fromUri(resolved.styleUri)
-            is ResolvedMapStyle.Json -> Style.Builder().fromJson(resolved.styleJson)
+        styleReady = false
+        val builder = when (resolvedStyle) {
+            is ResolvedMapStyle.Uri -> Style.Builder().fromUri(resolvedStyle.styleUri)
+            is ResolvedMapStyle.Json -> Style.Builder().fromJson(resolvedStyle.styleJson)
         }
         map.setStyle(builder) { style ->
-            ensureMarkerLayers(style)
-            updateMarkers(style, selfMarker, partnerMarker)
+            ensureCoupleLayers(style)
+            styleReady = true
+            renderScene(
+                map = map,
+                style = style,
+                renderer = bitmapRenderer,
+                density = density,
+                selfMarker = selfMarker,
+                partnerMarker = partnerMarker,
+                selfPos = animSelfLatLng,
+                partnerPos = animPartnerLatLng,
+                historyOverlay = historyOverlay,
+            )
         }
     }
 
-    LaunchedEffect(mapLibreMap, selfMarker, partnerMarker) {
-        val style = mapLibreMap?.style ?: return@LaunchedEffect
-        if (style.isFullyLoaded) {
-            ensureMarkerLayers(style)
-            updateMarkers(style, selfMarker, partnerMarker)
-        }
-    }
-
-    LaunchedEffect(mapLibreMap, cameraTarget, cameraTrigger) {
+    // Redraw layers cleanly on 60fps interpolated positions or history updates
+    LaunchedEffect(
+        mapLibreMap,
+        styleReady,
+        selfMarker,
+        partnerMarker,
+        animSelfLatLng,
+        animPartnerLatLng,
+        historyOverlay,
+    ) {
         val map = mapLibreMap ?: return@LaunchedEffect
-        moveCamera(map, selfMarker, partnerMarker, cameraTarget)
+        if (!styleReady) return@LaunchedEffect
+        val style = map.style ?: return@LaunchedEffect
+        renderScene(
+            map = map,
+            style = style,
+            renderer = bitmapRenderer,
+            density = density,
+            selfMarker = selfMarker,
+            partnerMarker = partnerMarker,
+            selfPos = animSelfLatLng,
+            partnerPos = animPartnerLatLng,
+            historyOverlay = historyOverlay,
+        )
+    }
+
+    // Initial auto-frame once coordinates exist + manual camera FAB trigger
+    val hasCoords = selfMarker != null || partnerMarker != null
+    LaunchedEffect(mapLibreMap, hasCoords) {
+        val map = mapLibreMap ?: return@LaunchedEffect
+        if (!initialCameraFramed && hasCoords) {
+            initialCameraFramed = true
+            moveCameraSafely(map, selfMarker, partnerMarker, MapCameraTarget.BOTH)
+        }
+    }
+    LaunchedEffect(mapLibreMap, cameraTarget, cameraTrigger) {
+        if (cameraTrigger > 0) {
+            val map = mapLibreMap ?: return@LaunchedEffect
+            moveCameraSafely(map, selfMarker, partnerMarker, cameraTarget)
+        }
     }
 
     AndroidView(
@@ -143,6 +242,8 @@ fun MapLibreMapView(
             mapView.apply {
                 getMapAsync { map ->
                     mapLibreMap = map
+                    map.uiSettings.isCompassEnabled = false
+                    map.uiSettings.isRotateGesturesEnabled = true
                 }
             }
         },
@@ -153,202 +254,338 @@ fun MapLibreMapView(
 private fun buildMapTilesHttpClient(
     tilesOverTor: Boolean,
     torSocksPort: Int?,
-    onTileBlockedOverTor: (TileFallbackAction.ShowTorBlockedBanner) -> Unit,
+    onTileBlocked: (TileFallbackAction.ShowTorBlockedBanner) -> Unit,
 ): OkHttpClient {
-    val dispatcher = Dispatcher().apply {
-        maxRequests = MapTilePolicy.OPENFREEMAP_MAX_CONCURRENT_REQUESTS
-        maxRequestsPerHost = MapTilePolicy.OPENFREEMAP_MAX_CONCURRENT_REQUESTS
-    }
+    val mainHandler = Handler(Looper.getMainLooper())
     val builder = OkHttpClient.Builder()
-        .dispatcher(dispatcher)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
 
-    if (MapTilePolicy.shouldBlockClearnetTiles(tilesOverTor, torSocksPort)) {
-        // Fail closed when Tiles-over-Tor is enabled before Tor SOCKS5 finishes bootstrapping.
-        builder.addInterceptor { chain ->
-            Response.Builder()
-                .request(chain.request())
-                .protocol(Protocol.HTTP_1_1)
-                .code(503)
-                .message("Waiting for Tor SOCKS5")
-                .body(ByteArray(0).toResponseBody("application/octet-stream".toMediaType()))
-                .build()
+    if (tilesOverTor) {
+        if (torSocksPort != null && torSocksPort > 0) {
+            builder.proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", torSocksPort)))
+        } else {
+            builder.addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                if (url.startsWith("http://127.0.0.1") || url.startsWith("file://")) {
+                    chain.proceed(chain.request())
+                } else {
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(503)
+                        .message("Tor SOCKS not ready (strict tilesOverTor)")
+                        .build()
+                }
+            }
         }
-        return builder.build()
     }
 
     builder.addInterceptor { chain ->
-        val resp = chain.proceed(chain.request())
-        val action = MapTilePolicy.handleTileHttpError(resp.code, tilesOverTor)
-        if (action is TileFallbackAction.ShowTorBlockedBanner) {
-            onTileBlockedOverTor(action)
+        val response = chain.proceed(chain.request())
+        val fallback = MapTilePolicy.handleTileHttpError(response.code, tilesOverTor)
+        if (fallback is TileFallbackAction.ShowTorBlockedBanner) {
+            mainHandler.post { onTileBlocked(fallback) }
         }
-        resp
-    }
-
-    if (tilesOverTor && torSocksPort != null && torSocksPort > 0) {
-        val socksAddr = InetSocketAddress(Socks5Connector.ipv4Loopback(), torSocksPort)
-        val proxy = Proxy(Proxy.Type.SOCKS, socksAddr)
-        // Prevent local clearnet DNS lookup by resolving to placeholder address + dialing unresolved host over SOCKS5h.
-        builder.dns(object : Dns {
-            override fun lookup(hostname: String): List<InetAddress> =
-                listOf(InetAddress.getByAddress(hostname, byteArrayOf(127, 0, 0, 1)))
-        })
-        builder.socketFactory(Socks5hSocketFactory(proxy))
+        response
     }
     return builder.build()
 }
 
-private class Socks5hSocketFactory(
-    private val socksProxy: Proxy,
-) : SocketFactory() {
-    override fun createSocket(): Socket = UnresolvedHostProxySocket(socksProxy)
-
-    override fun createSocket(host: String, port: Int): Socket =
-        createSocket().apply { connect(InetSocketAddress.createUnresolved(host, port)) }
-
-    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
-        createSocket().apply { connect(InetSocketAddress.createUnresolved(host, port)) }
-
-    override fun createSocket(host: InetAddress, port: Int): Socket =
-        createSocket().apply { connect(InetSocketAddress.createUnresolved(host.hostName, port)) }
-
-    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
-        createSocket().apply { connect(InetSocketAddress.createUnresolved(address.hostName, port)) }
-}
-
-private class UnresolvedHostProxySocket(proxy: Proxy) : Socket(proxy) {
-    override fun connect(endpoint: SocketAddress?) {
-        connect(endpoint, 0)
+private fun ensureCoupleLayers(style: Style) {
+    fun addSource(id: String) {
+        if (style.getSource(id) == null) style.addSource(GeoJsonSource(id))
     }
+    addSource(SRC_HISTORY_SELF)
+    addSource(SRC_HISTORY_PARTNER)
+    addSource(SRC_REPLAY)
+    addSource(SRC_CONNECT_ARC)
+    addSource(SRC_TOGETHER_HALO)
+    addSource(SRC_DISTANCE_PILL)
+    addSource(SRC_AVATARS)
 
-    override fun connect(endpoint: SocketAddress?, timeout: Int) {
-        val inet = endpoint as? InetSocketAddress ?: throw IOException("Unsupported endpoint: $endpoint")
-        val target = if (inet.isUnresolved) inet else InetSocketAddress.createUnresolved(inet.hostString, inet.port)
-        super.connect(target, timeout)
-    }
-}
-
-private fun ensureMarkerLayers(style: Style) {
-    if (style.getSource("self-source") == null) {
-        style.addSource(GeoJsonSource("self-source"))
+    if (style.getLayer(LAYER_HISTORY_SELF) == null) {
         style.addLayer(
-            CircleLayer("self-accuracy", "self-source").withProperties(
-                PropertyFactory.circleRadius(Expression.get("accRadius")),
-                PropertyFactory.circleColor(Color.parseColor("#2563EB")),
-                PropertyFactory.circleOpacity(0.16f),
-            )
-        )
-        style.addLayer(
-            CircleLayer("self-circle", "self-source").withProperties(
-                PropertyFactory.circleRadius(10f),
-                PropertyFactory.circleColor(Color.parseColor("#2563EB")),
-                PropertyFactory.circleStrokeWidth(3f),
-                PropertyFactory.circleStrokeColor(Color.WHITE),
-            )
-        )
-        style.addLayer(
-            SymbolLayer("self-label", "self-source").withProperties(
-                PropertyFactory.textField("{label}"),
-                PropertyFactory.textSize(12f),
-                PropertyFactory.textOffset(arrayOf(0f, 1.6f)),
-                PropertyFactory.textColor(Color.parseColor("#1E3A8A")),
-                PropertyFactory.textHaloColor(Color.WHITE),
-                PropertyFactory.textHaloWidth(1.5f),
-            )
+            LineLayer(LAYER_HISTORY_SELF, SRC_HISTORY_SELF).withProperties(
+                PropertyFactory.lineColor("#60A5FA"),
+                PropertyFactory.lineWidth(4.5f),
+                PropertyFactory.lineOpacity(0.72f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            ),
         )
     }
-    if (style.getSource("partner-source") == null) {
-        style.addSource(GeoJsonSource("partner-source"))
+    if (style.getLayer(LAYER_HISTORY_PARTNER) == null) {
         style.addLayer(
-            CircleLayer("partner-accuracy", "partner-source").withProperties(
-                PropertyFactory.circleRadius(Expression.get("accRadius")),
-                PropertyFactory.circleColor(Color.parseColor("#E11D48")),
-                PropertyFactory.circleOpacity(0.16f),
-            )
+            LineLayer(LAYER_HISTORY_PARTNER, SRC_HISTORY_PARTNER).withProperties(
+                PropertyFactory.lineColor("#FB7185"),
+                PropertyFactory.lineWidth(4.5f),
+                PropertyFactory.lineOpacity(0.80f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            ),
         )
+    }
+    if (style.getLayer(LAYER_CONNECT_ARC) == null) {
         style.addLayer(
-            CircleLayer("partner-circle", "partner-source").withProperties(
-                PropertyFactory.circleRadius(11f),
-                PropertyFactory.circleColor(Expression.get("markerColor")),
-                PropertyFactory.circleStrokeWidth(3f),
-                PropertyFactory.circleStrokeColor(Color.WHITE),
-            )
+            LineLayer(LAYER_CONNECT_ARC, SRC_CONNECT_ARC).withProperties(
+                PropertyFactory.lineColor("#E11D48"),
+                PropertyFactory.lineWidth(3.0f),
+                PropertyFactory.lineOpacity(0.88f),
+                PropertyFactory.lineDasharray(arrayOf(2.4f, 1.5f)),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+            ),
         )
+    }
+    if (style.getLayer(LAYER_REPLAY) == null) {
         style.addLayer(
-            SymbolLayer("partner-label", "partner-source").withProperties(
-                PropertyFactory.textField("{label}"),
-                PropertyFactory.textSize(12f),
-                PropertyFactory.textOffset(arrayOf(0f, 1.6f)),
-                PropertyFactory.textColor(Color.parseColor("#881337")),
-                PropertyFactory.textHaloColor(Color.WHITE),
-                PropertyFactory.textHaloWidth(1.5f),
-            )
+            CircleLayer(LAYER_REPLAY, SRC_REPLAY).withProperties(
+                PropertyFactory.circleRadius(8f),
+                PropertyFactory.circleColor("#F59E0B"),
+                PropertyFactory.circleStrokeColor("#FFFFFF"),
+                PropertyFactory.circleStrokeWidth(2.5f),
+            ),
+        )
+    }
+    if (style.getLayer(LAYER_TOGETHER_HALO) == null) {
+        style.addLayer(
+            CircleLayer(LAYER_TOGETHER_HALO, SRC_TOGETHER_HALO).withProperties(
+                PropertyFactory.circleRadius(42f),
+                PropertyFactory.circleColor("#E11D48"),
+                PropertyFactory.circleOpacity(0.18f),
+                PropertyFactory.circleStrokeWidth(2f),
+                PropertyFactory.circleStrokeColor("#FDA4AF"),
+                PropertyFactory.circleStrokeOpacity(0.45f),
+            ),
+        )
+    }
+    if (style.getLayer(LAYER_DISTANCE_PILL) == null) {
+        style.addLayer(
+            SymbolLayer(LAYER_DISTANCE_PILL, SRC_DISTANCE_PILL).withProperties(
+                PropertyFactory.iconImage(Expression.get("img")),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true),
+            ),
+        )
+    }
+    if (style.getLayer(LAYER_AVATARS) == null) {
+        style.addLayer(
+            SymbolLayer(LAYER_AVATARS, SRC_AVATARS).withProperties(
+                PropertyFactory.iconImage(Expression.get("img")),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true),
+                PropertyFactory.iconAnchor(Property.ICON_ANCHOR_CENTER),
+            ),
         )
     }
 }
 
-private fun updateMarkers(style: Style, selfMarker: MapMarkerData?, partnerMarker: MapMarkerData?) {
-    val selfSrc = style.getSourceAs<GeoJsonSource>("self-source")
-    selfSrc?.setGeoJson(
-        if (selfMarker != null) {
-            FeatureCollection.fromFeature(
-                Feature.fromGeometry(Point.fromLngLat(selfMarker.lng, selfMarker.lat)).apply {
-                    addStringProperty("label", selfMarker.label)
-                    addNumberProperty("accRadius", (selfMarker.accuracyMeters / 2.5f).coerceIn(14f, 44f))
-                }
-            )
-        } else {
-            FeatureCollection.fromFeatures(emptyArray())
-        }
-    )
-
-    val partnerSrc = style.getSourceAs<GeoJsonSource>("partner-source")
-    partnerSrc?.setGeoJson(
-        if (partnerMarker != null) {
-            val caption = buildString {
-                append(partnerMarker.label)
-                partnerMarker.batteryPct?.let { append(" · $it%") }
-            }
-            val colorHex = if (partnerMarker.isOnline) "#E11D48" else "#64748B"
-            FeatureCollection.fromFeature(
-                Feature.fromGeometry(Point.fromLngLat(partnerMarker.lng, partnerMarker.lat)).apply {
-                    addStringProperty("label", caption)
-                    addStringProperty("markerColor", colorHex)
-                    addNumberProperty("accRadius", (partnerMarker.accuracyMeters / 2.5f).coerceIn(14f, 44f))
-                }
-            )
-        } else {
-            FeatureCollection.fromFeatures(emptyArray())
-        }
-    )
-}
-
-private fun moveCamera(
+private fun renderScene(
     map: MapLibreMap,
+    style: Style,
+    renderer: MapMarkerBitmapRenderer,
+    density: Float,
     selfMarker: MapMarkerData?,
     partnerMarker: MapMarkerData?,
+    selfPos: LatLngPair?,
+    partnerPos: LatLngPair?,
+    historyOverlay: HistoryRouteOverlay,
+) {
+    // 1. Historical polyline routes
+    style.getSourceAs<GeoJsonSource>(SRC_HISTORY_SELF)?.setGeoJson(
+        buildLinesFeatureCollection(historyOverlay.selfSegments),
+    )
+    style.getSourceAs<GeoJsonSource>(SRC_HISTORY_PARTNER)?.setGeoJson(
+        buildLinesFeatureCollection(historyOverlay.partnerSegments),
+    )
+    val replayFeatures = listOfNotNull(
+        historyOverlay.replaySelfPoint?.let { Feature.fromGeometry(Point.fromLngLat(it.lng, it.lat)) },
+        historyOverlay.replayPartnerPoint?.let { Feature.fromGeometry(Point.fromLngLat(it.lng, it.lat)) },
+    )
+    style.getSourceAs<GeoJsonSource>(SRC_REPLAY)?.setGeoJson(FeatureCollection.fromFeatures(replayFeatures))
+
+    // Effective live interpolated positions
+    val effSelf = if (selfMarker != null) {
+        val pos = selfPos ?: LatLngPair(selfMarker.lat, selfMarker.lng)
+        selfMarker.copy(lat = pos.lat, lng = pos.lng)
+    } else null
+
+    val effPartner = if (partnerMarker != null) {
+        val pos = partnerPos ?: LatLngPair(partnerMarker.lat, partnerMarker.lng)
+        partnerMarker.copy(lat = pos.lat, lng = pos.lng)
+    } else null
+
+    val together = MapProximityPolicy.isTogether(effSelf, effPartner)
+
+    if (together && effSelf != null && effPartner != null) {
+        val midLat = (effSelf.lat + effPartner.lat) / 2.0
+        val midLng = (effSelf.lng + effPartner.lng) / 2.0
+        val midPt = Point.fromLngLat(midLng, midLat)
+
+        style.getSourceAs<GeoJsonSource>(SRC_CONNECT_ARC)?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+        style.getSourceAs<GeoJsonSource>(SRC_DISTANCE_PILL)?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+        style.getSourceAs<GeoJsonSource>(SRC_TOGETHER_HALO)?.setGeoJson(
+            FeatureCollection.fromFeature(Feature.fromGeometry(midPt)),
+        )
+
+        val imgId = "pin_together_${effSelf.label}_${effPartner.label}_${effSelf.avatarPath}_${effPartner.avatarPath}"
+        if (style.getImage(imgId) == null) {
+            style.addImage(
+                imgId,
+                renderer.renderTogetherHeartPin(
+                    selfName = effSelf.label,
+                    selfAvatarPath = effSelf.avatarPath,
+                    partnerName = effPartner.label,
+                    partnerAvatarPath = effPartner.avatarPath,
+                ),
+            )
+        }
+        val feat = Feature.fromGeometry(midPt).apply { addStringProperty("img", imgId) }
+        style.getSourceAs<GeoJsonSource>(SRC_AVATARS)?.setGeoJson(FeatureCollection.fromFeature(feat))
+        return
+    }
+
+    style.getSourceAs<GeoJsonSource>(SRC_TOGETHER_HALO)?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+
+    // 2. Curved arc + Distance pill when both exist and partner isn't paused
+    if (effSelf != null && effPartner != null && !effPartner.isPaused) {
+        val arcPts = MapProximityPolicy.curvedArcPoints(effSelf.lat, effSelf.lng, effPartner.lat, effPartner.lng)
+        val lineStr = LineString.fromLngLats(arcPts.map { Point.fromLngLat(it.lng, it.lat) })
+        style.getSourceAs<GeoJsonSource>(SRC_CONNECT_ARC)?.setGeoJson(
+            FeatureCollection.fromFeature(Feature.fromGeometry(lineStr)),
+        )
+
+        val midArc = arcPts[arcPts.size / 2]
+        val distStr = DistanceFormatter.formatDistance(
+            GeoMath.distanceMeters(effSelf.lat, effSelf.lng, effPartner.lat, effPartner.lng),
+        )
+        val pillImgId = "pill_$distStr"
+        if (style.getImage(pillImgId) == null) {
+            style.addImage(pillImgId, renderer.renderDistancePill(distStr, isTogether = false))
+        }
+        val pillFeat = Feature.fromGeometry(Point.fromLngLat(midArc.lng, midArc.lat)).apply {
+            addStringProperty("img", pillImgId)
+        }
+        style.getSourceAs<GeoJsonSource>(SRC_DISTANCE_PILL)?.setGeoJson(FeatureCollection.fromFeature(pillFeat))
+    } else {
+        style.getSourceAs<GeoJsonSource>(SRC_CONNECT_ARC)?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+        style.getSourceAs<GeoJsonSource>(SRC_DISTANCE_PILL)?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+    }
+
+    // 3. Individual portrait pins with automatic screen-space fan-out if zoomed far out
+    var renderSelfPos = effSelf?.let { LatLngPair(it.lat, it.lng) }
+    var renderPartnerPos = effPartner?.let { LatLngPair(it.lat, it.lng) }
+    val curSelfPos = renderSelfPos
+    val curPartnerPos = renderPartnerPos
+    if (curSelfPos != null && curPartnerPos != null) {
+        runCatching {
+            val sPt = map.projection.toScreenLocation(LatLng(curSelfPos.lat, curSelfPos.lng))
+            val pPt = map.projection.toScreenLocation(LatLng(curPartnerPos.lat, curPartnerPos.lng))
+            val dx = pPt.x - sPt.x
+            val dy = pPt.y - sPt.y
+            val distPx = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            val minPx = MapProximityPolicy.OVERLAP_THRESHOLD_DP * density
+            if (distPx in 0.1f..minPx) {
+                val push = (minPx - distPx) / 2f
+                val ux = dx / distPx
+                val uy = dy / distPx
+                val newS = map.projection.fromScreenLocation(PointF(sPt.x - ux * push, sPt.y - uy * push))
+                val newP = map.projection.fromScreenLocation(PointF(pPt.x + ux * push, pPt.y + uy * push))
+                renderSelfPos = LatLngPair(newS.latitude, newS.longitude)
+                renderPartnerPos = LatLngPair(newP.latitude, newP.longitude)
+            }
+        }
+    }
+
+    val pinFeatures = mutableListOf<Feature>()
+    if (effSelf != null && renderSelfPos != null) {
+        val imgId = "pin_self_${effSelf.label}_${effSelf.avatarPath}_${effSelf.isOnline}_${effSelf.batteryPct}"
+        if (style.getImage(imgId) == null) {
+            style.addImage(
+                imgId,
+                renderer.renderIndividualPin(
+                    cacheKey = imgId,
+                    displayName = effSelf.label,
+                    avatarPath = effSelf.avatarPath,
+                    isSelf = true,
+                    isOnline = effSelf.isOnline,
+                    isPaused = effSelf.isPaused,
+                    batteryPct = effSelf.batteryPct,
+                ),
+            )
+        }
+        pinFeatures.add(
+            Feature.fromGeometry(Point.fromLngLat(renderSelfPos.lng, renderSelfPos.lat)).apply {
+                addStringProperty("img", imgId)
+            },
+        )
+    }
+    if (effPartner != null && renderPartnerPos != null) {
+        val imgId = "pin_partner_${effPartner.label}_${effPartner.avatarPath}_${effPartner.isOnline}_${effPartner.isPaused}_${effPartner.batteryPct}"
+        if (style.getImage(imgId) == null) {
+            style.addImage(
+                imgId,
+                renderer.renderIndividualPin(
+                    cacheKey = imgId,
+                    displayName = effPartner.label,
+                    avatarPath = effPartner.avatarPath,
+                    isSelf = false,
+                    isOnline = effPartner.isOnline,
+                    isPaused = effPartner.isPaused,
+                    batteryPct = effPartner.batteryPct,
+                ),
+            )
+        }
+        pinFeatures.add(
+            Feature.fromGeometry(Point.fromLngLat(renderPartnerPos.lng, renderPartnerPos.lat)).apply {
+                addStringProperty("img", imgId)
+            },
+        )
+    }
+    style.getSourceAs<GeoJsonSource>(SRC_AVATARS)?.setGeoJson(FeatureCollection.fromFeatures(pinFeatures))
+}
+
+private fun buildLinesFeatureCollection(segments: List<List<LatLngPair>>): FeatureCollection {
+    val features = segments
+        .filter { it.size >= 2 }
+        .map { seg ->
+            val pts = seg.map { Point.fromLngLat(it.lng, it.lat) }
+            Feature.fromGeometry(LineString.fromLngLats(pts))
+        }
+    return FeatureCollection.fromFeatures(features)
+}
+
+private fun moveCameraSafely(
+    map: MapLibreMap,
+    self: MapMarkerData?,
+    partner: MapMarkerData?,
     target: MapCameraTarget,
 ) {
     when (target) {
-        MapCameraTarget.SELF -> if (selfMarker != null) {
-            map.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(selfMarker.lat, selfMarker.lng), 15.0))
+        MapCameraTarget.SELF -> {
+            self ?: return
+            map.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(self.lat, self.lng), 15.8), 650)
         }
-        MapCameraTarget.PARTNER -> if (partnerMarker != null) {
-            map.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(partnerMarker.lat, partnerMarker.lng), 15.0))
+        MapCameraTarget.PARTNER -> {
+            val pt = partner ?: self ?: return
+            map.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(pt.lat, pt.lng), 15.8), 650)
         }
         MapCameraTarget.BOTH -> {
-            if (selfMarker != null && partnerMarker != null) {
-                val bounds = LatLngBounds.Builder()
-                    .include(LatLng(selfMarker.lat, selfMarker.lng))
-                    .include(LatLng(partnerMarker.lat, partnerMarker.lng))
-                    .build()
-                map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 120))
-            } else if (partnerMarker != null) {
-                map.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(partnerMarker.lat, partnerMarker.lng), 14.0))
-            } else if (selfMarker != null) {
-                map.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(selfMarker.lat, selfMarker.lng), 14.0))
+            if (self != null && partner != null) {
+                val dist = GeoMath.distanceMeters(self.lat, self.lng, partner.lat, partner.lng)
+                if (dist <= 25.0 || (abs(self.lat - partner.lat) < 1e-4 && abs(self.lng - partner.lng) < 1e-4)) {
+                    val mid = LatLng((self.lat + partner.lat) / 2.0, (self.lng + partner.lng) / 2.0)
+                    map.animateCamera(CameraUpdateFactory.newLatLngZoom(mid, 16.5), 650)
+                } else {
+                    val bounds = LatLngBounds.Builder()
+                        .include(LatLng(self.lat, self.lng))
+                        .include(LatLng(partner.lat, partner.lng))
+                        .build()
+                    map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 160), 750)
+                }
+            } else {
+                val only = partner ?: self ?: return
+                map.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(only.lat, only.lng), 15.2), 650)
             }
         }
     }

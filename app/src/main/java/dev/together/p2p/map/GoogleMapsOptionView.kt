@@ -21,6 +21,7 @@ fun GoogleMapsOptionView(
     cameraTarget: MapCameraTarget,
     cameraTrigger: Int,
     modifier: Modifier = Modifier,
+    historyOverlay: HistoryRouteOverlay = HistoryRouteOverlay(),
 ) {
     // When built without -PenableGoogleMaps=true, fallback cleanly to MapLibre
     if (!GoogleMapsOption.isAvailableInBuild()) {
@@ -35,6 +36,7 @@ fun GoogleMapsOptionView(
             cameraTrigger = cameraTrigger,
             onTileBlockedOverTor = {},
             modifier = modifier,
+            historyOverlay = historyOverlay,
         )
         return
     }

@@ -48,6 +48,23 @@ object TorBootstrapCascadePolicy {
             }
         }
     }
+
+    fun selectResumeTransport(
+        mode: StoredBridgeMode,
+        lastWorkingStep: TransportStep?,
+        customBridges: List<String>,
+    ): TransportStep {
+        if (mode == StoredBridgeMode.AUTO && lastWorkingStep != null) {
+            return when (lastWorkingStep) {
+                is TransportStep.OBFS4 -> {
+                    val clean = customBridges.map { it.trim() }.filter { it.isNotEmpty() }
+                    if (clean.isNotEmpty()) TransportStep.OBFS4(clean) else TransportStep.SNOWFLAKE
+                }
+                else -> lastWorkingStep
+            }
+        }
+        return selectTransport(mode = mode, directElapsedMs = 0L, customBridges = customBridges)
+    }
 }
 
 data class HiddenServiceSpec(

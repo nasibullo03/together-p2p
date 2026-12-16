@@ -7,18 +7,22 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
-import android.location.Location
-import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
 import dev.together.p2p.MainActivity
 import dev.together.p2p.R
 import dev.together.p2p.TogetherApp
+import dev.together.p2p.permissions.BootRestoreWorker
 import dev.together.p2p.protocol.PeerMessage
+import dev.together.p2p.storage.MovementHistoryRecorder
 import dev.together.p2p.storage.SecurePrefsStore
 import dev.together.p2p.tor.PeerChannelManager
-import dev.together.p2p.tor.TorStatus
+import dev.together.p2p.tor.TorTransportManager
+import dev.together.p2p.tor.WakeScheduler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,59 +33,86 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
+/**
+ * Foreground location and Tor keepalive service (Option 1: Always-On Warm Tor).
+ * Shares `SharedLocationEngine` with UI, persists offline movement points before
+ * dispatching over Tor, and disconnects Tor only when the user enables Invisible Pause.
+ */
 class LocationForegroundService : Service() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var prefsStore: SecurePrefsStore
     private lateinit var peerChannelManager: PeerChannelManager
-    private lateinit var locationTracker: SystemLocationTracker
+    private lateinit var torManager: TorTransportManager
+    private lateinit var locationEngine: SharedLocationEngine
+    private lateinit var historyRecorder: MovementHistoryRecorder
+    private lateinit var wakeScheduler: WakeScheduler
     private lateinit var motionDetector: MotionDetector
+
     private val controller = TrackingModeController()
     private var dutyLoopJob: Job? = null
+    private var removeLocationListener: (() -> Unit)? = null
     private var startedActive = false
-    private var lastSentLocation: Location? = null
-    private var lastPublishedAtMs: Long = 0L
+
+    @Volatile
+    private var anchorLat: Double? = null
+
+    @Volatile
+    private var anchorLng: Double? = null
+
+    @Volatile
+    private var lastPublishedAtMs = 0L
+
+    @Volatile
+    private var lastAppliedIntervalMs = -1L
+
+    @Volatile
+    private var lastAppliedDistanceM = -1f
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannel()
         val container = TogetherApp.from(this).container
         prefsStore = container.prefsStore
         peerChannelManager = container.peerChannelManager
+        torManager = container.torManager
+        locationEngine = container.locationEngine
+        historyRecorder = container.movementHistoryRecorder()
+        wakeScheduler = container.wakeScheduler
+
         peerChannelManager.onPingNowReceived = {
-            locationTracker.requestFreshFix { fresh ->
-                if (fresh != null) {
-                    scope.launch { publishLocation(fresh) }
-                }
-            }
-        }
-        peerChannelManager.onPeerConnected = {
-            scope.launch { publishCurrentOrFreshLocation() }
-        }
-        locationTracker = SystemLocationTracker(this) { loc ->
-            val prev = lastSentLocation
-            if (prev == null || prev.distanceTo(loc) >= 50f) {
-                controller.onLocationMovedSignificantly()
-            }
-            lastSentLocation = loc
-            scope.launch { publishLocation(loc) }
-        }
-        motionDetector = MotionDetector(this) {
-            controller.onSignificantMotion()
             scope.launch {
-                peerChannelManager.wakeFromDutyCycle()
-                locationTracker.requestFreshFix { fresh ->
-                    if (fresh != null) {
-                        scope.launch { publishLocation(fresh) }
+                WakeScheduler.withBoundedWakeLock(this@LocationForegroundService, "PingNow", 12_000L) {
+                    locationEngine.requestFreshFix { fresh ->
+                        scope.launch { publishSmoothedFix(fresh, force = true) }
                     }
                 }
             }
         }
+
+        removeLocationListener = locationEngine.addFixListener { smoothed ->
+            scope.launch {
+                val movedFar = checkAndUpdateAnchor(smoothed.lat, smoothed.lng)
+                if (movedFar) {
+                    controller.onLocationMovedSignificantly(System.currentTimeMillis())
+                }
+                publishSmoothedFix(smoothed, force = movedFar)
+            }
+        }
+
+        motionDetector = MotionDetector(this) {
+            controller.onSignificantMotion(System.currentTimeMillis())
+            applyCurrentPollProfile()
+            locationEngine.requestFreshFix { fresh ->
+                scope.launch { publishSmoothedFix(fresh, force = true) }
+            }
+        }
+
+        createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundLocation()
-        when (intent?.action) {
+        val action = intent?.action ?: ACTION_START
+        when (action) {
             ACTION_PAUSE -> {
                 handlePause()
                 return START_NOT_STICKY
@@ -96,159 +127,252 @@ class LocationForegroundService : Service() {
             }
             else -> {
                 val settings = prefsStore.loadSettings()
-                if (settings.isInvisiblePaused) {
+                if (settings.isInvisiblePaused || prefsStore.loadPairConfig() == null) {
                     handlePause()
                     return START_NOT_STICKY
                 }
                 ensureActiveRuntime()
-                val mode = if (settings.liveModeEnabled) TrackingMode.LIVE else TrackingMode.BALANCED_BACKGROUND
-                applyMode(mode)
+                applyMode(if (settings.liveModeEnabled) TrackingMode.LIVE else TrackingMode.BALANCED_BACKGROUND)
             }
         }
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        val settings = prefsStore.loadSettings()
+        if (!settings.isInvisiblePaused && prefsStore.loadPairConfig() != null) {
+            wakeScheduler.scheduleKeepalive(60_000L)
+            runCatching {
+                WorkManager.getInstance(applicationContext).enqueueUniqueWork(
+                    "together_task_removed_restore",
+                    ExistingWorkPolicy.REPLACE,
+                    OneTimeWorkRequestBuilder<BootRestoreWorker>().build(),
+                )
+            }
+        }
+    }
+
     private fun ensureActiveRuntime() {
         if (!startedActive) {
-            startedActive = true
-            peerChannelManager.startIfPaired()
+            startForegroundLocation()
             motionDetector.start()
+            peerChannelManager.startIfPaired()
+            startedActive = true
+        }
+        scope.launch {
+            torManager.wakeNetwork()
+            peerChannelManager.wakeFromDutyCycle()
+        }
+        wakeScheduler.scheduleKeepalive()
+        if (dutyLoopJob?.isActive != true) {
             startDutyLoop()
-            scope.launch { publishCurrentOrFreshLocation() }
         }
     }
 
     private fun startForegroundLocation() {
-        val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        runCatching {
+            startForeground(NOTIFICATION_ID, buildNotification())
+        }.onFailure { err ->
+            Log.e(TAG, "Unable to enter foreground", err)
+            stopSelf()
         }
     }
 
     private fun applyMode(mode: TrackingMode) {
-        val decision = controller.setMode(mode)
+        val decision = controller.setMode(mode, System.currentTimeMillis())
         if (decision.shouldStopService) {
             handlePause()
             return
         }
-        locationTracker.start(decision.locationPollIntervalMs, decision.minDistanceMeters)
-        scope.launch { publishCurrentOrFreshLocation() }
+        scope.launch {
+            torManager.wakeNetwork()
+            peerChannelManager.wakeFromDutyCycle()
+        }
+        applyPollProfile(decision.locationPollIntervalMs, decision.minDistanceMeters)
+        scope.launch {
+            publishCurrentOrFreshFix()
+        }
+    }
+
+    private fun applyCurrentPollProfile() {
+        val decision = controller.evaluate(System.currentTimeMillis())
+        if (!decision.shouldStopService) {
+            applyPollProfile(decision.locationPollIntervalMs, decision.minDistanceMeters)
+        }
+    }
+
+    private fun applyPollProfile(intervalMs: Long, minDistanceM: Float) {
+        if (intervalMs <= 0L) return
+        if (lastAppliedIntervalMs == intervalMs && lastAppliedDistanceM == minDistanceM) return
+        lastAppliedIntervalMs = intervalMs
+        lastAppliedDistanceM = minDistanceM
+        locationEngine.ensureStarted(intervalMs, minDistanceM)
     }
 
     private fun startDutyLoop() {
         dutyLoopJob?.cancel()
         dutyLoopJob = scope.launch {
+            var lastPruneAtMs = 0L
             while (isActive) {
-                delay(15_000L)
-                val decision = controller.evaluate()
-                locationTracker.start(decision.locationPollIntervalMs, decision.minDistanceMeters)
-                if (!peerChannelManager.peerConnected.value && decision.torAwake) {
-                    peerChannelManager.nudgeDialIfNeeded()
+                delay(20_000L)
+                val settings = prefsStore.loadSettings()
+                if (settings.isInvisiblePaused || prefsStore.loadPairConfig() == null) {
+                    handlePause()
+                    break
                 }
-                if (decision.mode == TrackingMode.LIVE &&
-                    System.currentTimeMillis() - lastPublishedAtMs >= 12_000L
-                ) {
-                    locationTracker.requestFreshFix { fresh ->
-                        if (fresh != null) {
-                            scope.launch { publishLocation(fresh) }
-                        }
+                val now = System.currentTimeMillis()
+                val decision = controller.evaluate(now)
+                if (decision.shouldStopService) {
+                    handlePause()
+                    break
+                }
+
+                // Warm Always-On Tor: keep network awake and adjust GPS polling frequency only
+                torManager.wakeNetwork()
+                peerChannelManager.wakeFromDutyCycle()
+                applyPollProfile(decision.locationPollIntervalMs, decision.minDistanceMeters)
+
+                if (now - lastPublishedAtMs >= decision.locationPollIntervalMs.coerceAtLeast(30_000L)) {
+                    locationEngine.requestFreshFix { fresh ->
+                        scope.launch { publishSmoothedFix(fresh, force = true) }
+                    }
+                    val fallback = locationEngine.latestFix.value ?: locationEngine.seedFromLastKnownIfEmpty()
+                    if (fallback != null && now - lastPublishedAtMs >= 180_000L) {
+                        publishSmoothedFix(fallback, force = false)
                     }
                 }
-                when (decision.cycleAction) {
-                    TorCycleAction.SLEEP -> peerChannelManager.sleepForDutyCycle()
-                    TorCycleAction.WAKE_CHECKIN -> {
-                        peerChannelManager.wakeFromDutyCycle()
-                        peerChannelManager.nudgeDialIfNeeded()
-                        // Wait up to 45s for Tor + peer connect + flush before returning to stationary sleep
-                        var waited = 0L
-                        while (isActive && waited < 45_000L) {
-                            if (peerChannelManager.peerConnected.value) break
-                            delay(1_500L)
-                            waited += 1_500L
-                        }
-                        locationTracker.getBestLastKnownLocation()?.let { publishLocation(it) }
-                        delay(4_000L)
-                        controller.markCheckInCompleted()
-                    }
-                    TorCycleAction.STAY_AWAKE -> {
-                        if (peerChannelManager.torManager.status.value == TorStatus.SLEEPING) {
-                            peerChannelManager.wakeFromDutyCycle()
-                        }
-                    }
+
+                if (now - lastPruneAtMs >= PRUNE_INTERVAL_MS) {
+                    lastPruneAtMs = now
+                    historyRecorder.pruneExpired(settings.historyRetentionHours, now)
                 }
             }
         }
     }
 
-    private suspend fun publishCurrentOrFreshLocation() {
-        val now = System.currentTimeMillis()
-        if (lastPublishedAtMs > 0L && now - lastPublishedAtMs < 5_000L) {
-            return
+    private suspend fun publishCurrentOrFreshFix() {
+        val existing = locationEngine.latestFix.value ?: locationEngine.seedFromLastKnownIfEmpty()
+        if (existing != null) {
+            publishSmoothedFix(existing, force = true)
         }
-        val cached = locationTracker.getBestLastKnownLocation()
-        if (cached != null) {
-            publishLocation(cached)
-        }
-        locationTracker.requestFreshFix { fresh ->
-            if (fresh != null && (cached == null || fresh.time > cached.time)) {
-                scope.launch { publishLocation(fresh) }
-            }
+        locationEngine.requestFreshFix { fresh ->
+            scope.launch { publishSmoothedFix(fresh, force = true) }
         }
     }
 
-    private suspend fun publishLocation(loc: Location) {
+    private suspend fun publishSmoothedFix(fix: SmoothedFix, force: Boolean) {
         val settings = prefsStore.loadSettings()
         if (settings.isInvisiblePaused) return
-        lastSentLocation = loc
-        lastPublishedAtMs = System.currentTimeMillis()
-        val battery = locationTracker.readBatterySnapshot()
-        val decision = controller.evaluate()
-        val packet = PeerMessage.LocationPacket(
-            seqId = prefsStore.nextSeqId(),
-            lat = loc.latitude,
-            lng = loc.longitude,
-            accuracyMeters = if (loc.hasAccuracy()) loc.accuracy else 25f,
-            speedMps = if (loc.hasSpeed()) loc.speed else 0f,
-            bearing = if (loc.hasBearing()) loc.bearing else 0f,
-            batteryPct = if (settings.shareBatteryLevel) battery.levelPct else null,
-            isCharging = if (settings.shareBatteryLevel) battery.isCharging else false,
-            activityState = locationTracker.inferActivityState(loc, decision.isStationary),
-            timestampUtcMs = System.currentTimeMillis(),
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastPublishedAtMs) < MIN_PUBLISH_GAP_MS) {
+            return
+        }
+        lastPublishedAtMs = now
+
+        val seqId = prefsStore.nextSeqId()
+        historyRecorder.recordSelfPoint(
+            lat = fix.lat,
+            lng = fix.lng,
+            accuracyMeters = fix.accuracyMeters,
+            speedMps = fix.speedMps,
+            bearingDeg = fix.bearingDeg,
+            activityState = fix.activityState,
+            timestampUtcMs = fix.timestampUtcMs,
+            seqId = seqId,
             isPaused = false,
+            enabled = settings.movementHistoryEnabled,
+            shareWithPartner = settings.historyShareWithPartner,
         )
-        peerChannelManager.sendOrQueue(packet)
+
+        val battery = locationEngine.readBatterySnapshot()
+        val pkt = PeerMessage.LocationPacket(
+            seqId = seqId,
+            lat = fix.lat,
+            lng = fix.lng,
+            accuracyMeters = fix.accuracyMeters,
+            speedMps = fix.speedMps,
+            bearing = fix.bearingDeg,
+            batteryPct = if (settings.shareBatteryLevel) battery.levelPct else null,
+            isCharging = settings.shareBatteryLevel && battery.isCharging,
+            activityState = fix.activityState,
+            timestampUtcMs = fix.timestampUtcMs,
+            isPaused = false,
+            protocolCaps = PeerMessage.CAP_V2_FEATURES,
+        )
+        peerChannelManager.sendOrQueue(pkt)
+    }
+
+    private fun checkAndUpdateAnchor(lat: Double, lng: Double): Boolean {
+        val prevLat = anchorLat
+        val prevLng = anchorLng
+        if (prevLat == null || prevLng == null) {
+            anchorLat = lat
+            anchorLng = lng
+            return true
+        }
+        val moved = GeoMath.distanceMeters(prevLat, prevLng, lat, lng)
+        if (moved >= SIGNIFICANT_ANCHOR_MOVE_METERS) {
+            anchorLat = lat
+            anchorLng = lng
+            return true
+        }
+        return false
     }
 
     private fun handlePause() {
         dutyLoopJob?.cancel()
         motionDetector.stop()
-        locationTracker.stop()
+        locationEngine.stopTracking()
+        wakeScheduler.cancel()
+        lastAppliedIntervalMs = -1L
+        lastAppliedDistanceM = -1f
         startedActive = false
+
+        val pausedSettings = prefsStore.loadSettings().copy(isInvisiblePaused = true, liveModeEnabled = false)
+        prefsStore.saveSettings(pausedSettings)
+        val seqId = prefsStore.nextSeqId()
+        val battery = locationEngine.readBatterySnapshot()
+        val pausedPkt = controller.buildPausedLocationPacket(
+            seqId = seqId,
+            nowUtcMs = System.currentTimeMillis(),
+            batteryPct = battery.levelPct,
+            isCharging = battery.isCharging,
+        )
         scope.launch {
-            val settings = prefsStore.loadSettings()
-            prefsStore.saveSettings(settings.copy(isInvisiblePaused = true))
-            val battery = locationTracker.readBatterySnapshot()
-            val paused = controller.buildPausedLocationPacket(
-                seqId = prefsStore.nextSeqId(),
-                batteryPct = if (settings.shareBatteryLevel) battery.levelPct else null,
-                isCharging = if (settings.shareBatteryLevel) battery.isCharging else false,
-            )
-            withTimeoutOrNull(4_000L) {
-                peerChannelManager.sendOrQueue(paused)
+            try {
+                historyRecorder.recordSelfPoint(
+                    lat = 0.0,
+                    lng = 0.0,
+                    accuracyMeters = 0f,
+                    speedMps = 0f,
+                    bearingDeg = 0f,
+                    activityState = dev.together.p2p.protocol.ActivityState.STILL,
+                    timestampUtcMs = System.currentTimeMillis(),
+                    seqId = seqId,
+                    isPaused = true,
+                    enabled = pausedSettings.movementHistoryEnabled,
+                    shareWithPartner = pausedSettings.historyShareWithPartner,
+                )
+                withTimeoutOrNull(4_000L) {
+                    peerChannelManager.sendOrQueue(pausedPkt)
+                    peerChannelManager.flushOutboxNow()
+                    delay(800L)
+                }
+            } finally {
+                peerChannelManager.sleepForDutyCycle()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
-            peerChannelManager.sleepForDutyCycle()
-            stopSelf()
         }
     }
 
     override fun onDestroy() {
         dutyLoopJob?.cancel()
+        removeLocationListener?.invoke()
+        removeLocationListener = null
         motionDetector.stop()
-        locationTracker.stop()
-        peerChannelManager.onPingNowReceived = null
-        peerChannelManager.onPeerConnected = null
+        locationEngine.stopTracking()
         scope.cancel()
         super.onDestroy()
     }
@@ -291,6 +415,11 @@ class LocationForegroundService : Service() {
     }
 
     companion object {
+        private const val TAG = "LocationFgService"
+        private const val MIN_PUBLISH_GAP_MS = 4_500L
+        private const val SIGNIFICANT_ANCHOR_MOVE_METERS = 25.0
+        private const val PRUNE_INTERVAL_MS = 3_600_000L
+
         const val CHANNEL_ID = "together_location_channel"
         const val NOTIFICATION_ID = 1001
         const val ACTION_START = "dev.together.p2p.ACTION_START_LOCATION"

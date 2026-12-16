@@ -10,21 +10,28 @@ import androidx.lifecycle.viewModelScope
 import dev.together.p2p.BuildConfig
 import dev.together.p2p.TogetherApp
 import dev.together.p2p.location.LocationForegroundService
-import dev.together.p2p.location.SystemLocationTracker
+import dev.together.p2p.location.TrackingMode
+import dev.together.p2p.map.HistoryOwnerFilter
 import dev.together.p2p.permissions.OemAutostartNavigator
 import dev.together.p2p.permissions.PermissionStateChecker
 import dev.together.p2p.protocol.PeerMessage
+import dev.together.p2p.protocol.PulseType
 import dev.together.p2p.storage.AppSettings
 import dev.together.p2p.storage.AvatarProcessor
+import dev.together.p2p.storage.HistoryOwner
 import dev.together.p2p.updater.GitHubReleaseInfo
 import dev.together.p2p.updater.UpdateState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val container = TogetherApp.from(application).container
@@ -32,13 +39,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val torManager = container.torManager
     private val channelManager = container.peerChannelManager
     private val updater = container.updater
-
-    private val locationTracker = SystemLocationTracker(application) { loc ->
-        coordinator.updateSelfLocation(loc.latitude, loc.longitude, if (loc.hasAccuracy()) loc.accuracy else 20f)
-    }
+    private val locationEngine = container.locationEngine
 
     val coordinator = AppStateCoordinator(prefsStore) { container.outboxRepository() }
     val state: StateFlow<AppUiState> = coordinator.state
+
+    private val historyQuery = MutableStateFlow(HistoryOwnerFilter.BOTH to 24)
 
     init {
         coordinator.ensureIdentityKeys()
@@ -48,6 +54,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             container.observePartnerState().collect { partner ->
                 coordinator.updatePartnerState(partner)
             }
+        }
+
+        viewModelScope.launch {
+            locationEngine.latestFix.collect { fix ->
+                if (fix != null) {
+                    coordinator.updateSelfLocation(fix.lat, fix.lng, fix.accuracyMeters)
+                    val battery = locationEngine.readBatterySnapshot()
+                    coordinator.updateSelfTelemetry(
+                        batteryPct = battery.levelPct,
+                        activityState = fix.activityState,
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            channelManager.presenceStatus.collect { presence ->
+                coordinator.updatePresenceTelemetry(
+                    online = presence?.isOnline == true,
+                    rttMs = presence?.rttMs,
+                    measuredAtMs = presence?.measuredAtUtcMs,
+                )
+            }
+        }
+
+        viewModelScope.launch {
+            container.incomingPulses.collect { pulse ->
+                val partnerName = coordinator.state.value.partnerState?.displayName
+                    ?.ifBlank { "Партнёр" } ?: "Партнёр"
+                val text = when (pulse.pulseType) {
+                    PulseType.MISS_YOU -> "❤️ $partnerName скучает по вам!"
+                    PulseType.WAVE -> "👋 $partnerName машет вам!"
+                    PulseType.WHERE_ARE_YOU -> "📍 $partnerName спрашивает, как вы!"
+                    PulseType.PING_NOW -> null
+                }
+                if (text != null) {
+                    coordinator.updateIncomingLoveBanner(text)
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            historyQuery
+                .flatMapLatest { (filter, hours) ->
+                    val ownerArg = when (filter) {
+                        HistoryOwnerFilter.BOTH -> null
+                        HistoryOwnerFilter.SELF_ONLY -> HistoryOwner.SELF
+                        HistoryOwnerFilter.PARTNER_ONLY -> HistoryOwner.PARTNER
+                    }
+                    container.observeMovementHistory(ownerArg, hours)
+                }
+                .collect { points ->
+                    coordinator.setHistoryPoints(points)
+                }
         }
 
         viewModelScope.launch {
@@ -137,9 +197,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val status = PermissionStateChecker.check(getApplication())
         coordinator.updatePermissions(status)
         if (status.fineLocation || status.coarseLocation) {
-            locationTracker.getBestLastKnownLocation()?.let { loc ->
-                coordinator.updateSelfLocation(loc.latitude, loc.longitude, if (loc.hasAccuracy()) loc.accuracy else 20f)
-            }
+            locationEngine.seedFromLastKnownIfEmpty()
         }
     }
 
@@ -149,12 +207,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!st.settings.appSettings.isInvisiblePaused &&
             (st.permissions.fineLocation || st.permissions.coarseLocation)
         ) {
-            locationTracker.start(15_000L, 10f)
+            locationEngine.ensureStarted(5_000L, 5f)
+            locationEngine.requestFreshFix()
+        }
+        if (st.pairingStep == PairingStep.PAIRED && !st.settings.appSettings.isInvisiblePaused) {
+            viewModelScope.launch(Dispatchers.IO) {
+                channelManager.forceDialNow()
+                channelManager.probePartnerPresenceNow()
+            }
+        }
+        if (prefsStore.loadSettings().autoCheckUpdates) {
+            viewModelScope.launch {
+                updater.checkForUpdatesIfNeeded()
+            }
         }
     }
 
     fun onActivityStopped() {
-        locationTracker.stop()
+        val st = coordinator.state.value
+        // Only stop location tracking in UI if not actively paired in foreground service
+        if (st.pairingStep != PairingStep.PAIRED || st.settings.appSettings.isInvisiblePaused) {
+            locationEngine.stopTracking()
+        }
     }
 
     fun startPeerAndTrackingIfReady() {
@@ -167,7 +241,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             runCatching {
                 ContextCompat.startForegroundService(ctx, LocationForegroundService.startIntent(ctx))
             }
-            locationTracker.start(15_000L, 10f)
+            locationEngine.ensureStarted(10_000L, 8f)
         }
         channelManager.startIfPaired()
     }
@@ -206,8 +280,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun sendProfileToPartner(avatarBytes: ByteArray, sha256: String?) {
         val name = coordinator.state.value.profile.displayName
         val chunkSize = 16_384
-        if (avatarBytes.isEmpty()) {
-            channelManager.sendOrQueue(
+        val packets = if (avatarBytes.isEmpty()) {
+            listOf(
                 PeerMessage.ProfilePacket(
                     seqId = prefsStore.nextSeqId(),
                     displayName = name,
@@ -215,15 +289,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     chunkIndex = 0,
                     totalChunks = 1,
                     avatarChunk = ByteArray(0),
-                )
+                    protocolCaps = PeerMessage.CAP_V2_FEATURES,
+                ),
             )
-            return
-        }
-        val total = (avatarBytes.size + chunkSize - 1) / chunkSize
-        for (i in 0 until total) {
-            val start = i * chunkSize
-            val end = minOf(start + chunkSize, avatarBytes.size)
-            channelManager.sendOrQueue(
+        } else {
+            val total = (avatarBytes.size + chunkSize - 1) / chunkSize
+            (0 until total).map { i ->
+                val start = i * chunkSize
+                val end = minOf(start + chunkSize, avatarBytes.size)
                 PeerMessage.ProfilePacket(
                     seqId = prefsStore.nextSeqId(),
                     displayName = name,
@@ -231,62 +304,134 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     chunkIndex = i,
                     totalChunks = total,
                     avatarChunk = avatarBytes.copyOfRange(start, end),
+                    protocolCaps = PeerMessage.CAP_V2_FEATURES,
                 )
-            )
+            }
         }
+        channelManager.replaceAndSendProfile(packets)
     }
 
     fun pingPartner() {
-        channelManager.nudgeDialIfNeeded()
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
+            channelManager.forceDialNow()
+            channelManager.probePartnerPresenceNow()
             coordinator.onPingPartnerClicked(
-                isPeerConnected = coordinator.state.value.peerConnected,
+                isPeerConnected = channelManager.peerConnected.value || coordinator.state.value.peerConnected,
                 sendNow = { channelManager.sendOrQueue(it) },
             )
+            channelManager.flushOutboxNow()
+        }
+    }
+
+    fun sendPulse(pulseType: PulseType) {
+        viewModelScope.launch(Dispatchers.IO) {
+            channelManager.forceDialNow()
+            coordinator.onPulseClicked(
+                isPeerConnected = channelManager.peerConnected.value || coordinator.state.value.peerConnected,
+                pulseType = pulseType,
+                sendDirect = { channelManager.sendOrQueue(it) },
+            )
+            channelManager.flushOutboxNow()
+        }
+    }
+
+    fun probePartnerPresenceNow() {
+        viewModelScope.launch(Dispatchers.IO) {
+            channelManager.forceDialNow()
+            val ok = channelManager.probePartnerPresenceNow()
+            if (!ok && !coordinator.state.value.peerConnected) {
+                coordinator.onPingPartnerClicked(
+                    isPeerConnected = false,
+                    sendNow = { channelManager.sendOrQueue(it) },
+                )
+            }
+        }
+    }
+
+    fun dismissLoveBanner() {
+        coordinator.updateIncomingLoveBanner(null)
+    }
+
+    fun setTrackingMode(mode: TrackingMode) {
+        coordinator.setTrackingMode(mode)
+        val ctx = getApplication<Application>()
+        val st = coordinator.state.value
+        val hasLocPerm = st.permissions.fineLocation || st.permissions.coarseLocation
+
+        when (mode) {
+            TrackingMode.PAUSED -> {
+                locationEngine.stopTracking()
+                runCatching {
+                    ContextCompat.startForegroundService(
+                        ctx,
+                        Intent(ctx, LocationForegroundService::class.java).apply {
+                            action = LocationForegroundService.ACTION_PAUSE
+                        },
+                    )
+                }
+            }
+            TrackingMode.LIVE -> {
+                startPeerAndTrackingIfReady()
+                if (hasLocPerm) {
+                    runCatching {
+                        ContextCompat.startForegroundService(
+                            ctx,
+                            Intent(ctx, LocationForegroundService::class.java).apply {
+                                action = LocationForegroundService.ACTION_LIVE
+                            },
+                        )
+                    }
+                }
+            }
+            TrackingMode.BALANCED_BACKGROUND -> {
+                startPeerAndTrackingIfReady()
+                if (hasLocPerm) {
+                    runCatching {
+                        ContextCompat.startForegroundService(
+                            ctx,
+                            Intent(ctx, LocationForegroundService::class.java).apply {
+                                action = LocationForegroundService.ACTION_BALANCED
+                            },
+                        )
+                    }
+                }
+            }
         }
     }
 
     fun toggleInvisiblePause() {
-        val currentlyPaused = coordinator.state.value.settings.appSettings.isInvisiblePaused
-        val nextPaused = !currentlyPaused
-        coordinator.updateAppSettings { it.copy(isInvisiblePaused = nextPaused) }
-        val ctx = getApplication<Application>()
-        if (nextPaused) {
-            locationTracker.stop()
-            runCatching {
-                ContextCompat.startForegroundService(
-                    ctx,
-                    Intent(ctx, LocationForegroundService::class.java).apply {
-                        action = LocationForegroundService.ACTION_PAUSE
-                    }
-                )
-            }
-        } else {
-            startPeerAndTrackingIfReady()
-        }
+        val current = coordinator.state.value.settings.activeTrackingMode
+        val next = if (current == TrackingMode.PAUSED) TrackingMode.BALANCED_BACKGROUND else TrackingMode.PAUSED
+        setTrackingMode(next)
     }
 
     fun toggleLiveMode() {
-        val nextLive = !coordinator.state.value.settings.appSettings.liveModeEnabled
-        coordinator.updateAppSettings { it.copy(liveModeEnabled = nextLive) }
-        val ctx = getApplication<Application>()
-        val st = coordinator.state.value
-        if (!st.settings.appSettings.isInvisiblePaused &&
-            (st.permissions.fineLocation || st.permissions.coarseLocation)
-        ) {
-            val serviceAction = if (nextLive) {
-                LocationForegroundService.ACTION_LIVE
-            } else {
-                LocationForegroundService.ACTION_BALANCED
-            }
-            runCatching {
-                ContextCompat.startForegroundService(
-                    ctx,
-                    Intent(ctx, LocationForegroundService::class.java).apply {
-                        action = serviceAction
-                    }
-                )
-            }
+        val current = coordinator.state.value.settings.activeTrackingMode
+        val next = if (current == TrackingMode.LIVE) TrackingMode.BALANCED_BACKGROUND else TrackingMode.LIVE
+        setTrackingMode(next)
+    }
+
+    fun setHistoryFilter(filter: HistoryOwnerFilter) {
+        coordinator.setHistoryFilter(filter)
+        historyQuery.value = filter to coordinator.state.value.historyWindowHours
+    }
+
+    fun setHistoryWindowHours(hours: Int) {
+        coordinator.setHistoryWindowHours(hours)
+        historyQuery.value = coordinator.state.value.historyFilter to hours
+    }
+
+    fun setHistoryReplayProgress(progress: Float?) {
+        coordinator.setHistoryReplayProgress(progress)
+    }
+
+    fun setHistoryExpanded(expanded: Boolean) {
+        coordinator.setHistoryExpanded(expanded)
+    }
+
+    fun wipeHistoryNow() {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.movementHistoryRecorder().wipeAllHistory()
         }
     }
 
@@ -331,7 +476,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun wipeAllData() {
         viewModelScope.launch {
-            locationTracker.stop()
             val ctx = getApplication<Application>()
             runCatching { ctx.stopService(LocationForegroundService.startIntent(ctx)) }
             withContext(Dispatchers.IO) {
@@ -343,8 +487,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
-        locationTracker.stop()
-        // Shared TorTransportManager, PeerChannelManager, and AppDatabase remain managed by AppContainer
         super.onCleared()
     }
 

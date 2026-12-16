@@ -4,9 +4,11 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import dev.together.p2p.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -16,7 +18,7 @@ import okhttp3.CacheControl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
-import java.io.FileOutputStream
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class GitHubEndpoints(
@@ -32,10 +34,45 @@ sealed interface UpdateState {
     data object Checking : UpdateState
     data class UpToDate(val currentVersion: String) : UpdateState
     data class Available(val release: GitHubReleaseInfo) : UpdateState
-    data class Downloading(val progressPct: Int, val release: GitHubReleaseInfo) : UpdateState
+    data class Downloading(
+        val progressPct: Int,
+        val release: GitHubReleaseInfo,
+        val downloadedBytes: Long = 0L,
+        val totalBytes: Long = release.apkSizeBytes.coerceAtLeast(0L),
+        val speedBytesPerSec: Long = 0L,
+    ) : UpdateState
     data class ReadyToInstall(val release: GitHubReleaseInfo, val apkFile: File) : UpdateState
     data class NeedsInstallPermission(val release: GitHubReleaseInfo, val apkFile: File) : UpdateState
     data class Error(val message: String) : UpdateState
+}
+
+fun formatDownloadStatus(state: UpdateState.Downloading): String {
+    val tag = state.release.tagName
+    val totalMb = state.totalBytes.takeIf { it > 0L }?.let { formatMegabytes(it) }
+    if (state.downloadedBytes <= 0L) {
+        return if (totalMb != null) {
+            "Загрузка $tag: соединение… ($totalMb МБ)"
+        } else {
+            "Загрузка $tag: соединение…"
+        }
+    }
+    val doneMb = formatMegabytes(state.downloadedBytes)
+    val progressPart = if (totalMb != null) {
+        "${state.progressPct}% · $doneMb / $totalMb МБ"
+    } else {
+        "$doneMb МБ"
+    }
+    val speedPart = formatSpeed(state.speedBytesPerSec)?.let { " · $it" }.orEmpty()
+    return "Загрузка $tag: $progressPart$speedPart"
+}
+
+private fun formatMegabytes(bytes: Long): String =
+    String.format(Locale.US, "%.1f", bytes / (1024.0 * 1024.0))
+
+private fun formatSpeed(bytesPerSec: Long): String? = when {
+    bytesPerSec >= 1024L * 1024L -> String.format(Locale.US, "%.1f МБ/с", bytesPerSec / (1024.0 * 1024.0))
+    bytesPerSec >= 1024L -> "${bytesPerSec / 1024L} КБ/с"
+    else -> null
 }
 
 class GitHubSelfUpdater(
@@ -43,6 +80,7 @@ class GitHubSelfUpdater(
     private val endpoints: GitHubEndpoints = GitHubEndpoints(),
     private val currentVersion: String = BuildConfig.VERSION_NAME,
     private val enabled: Boolean = BuildConfig.ENABLE_SELF_UPDATE,
+    private val downloader: ParallelApkDownloader = ParallelApkDownloader(),
 ) {
     private val _state = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val state: StateFlow<UpdateState> = _state.asStateFlow()
@@ -199,39 +237,41 @@ class GitHubSelfUpdater(
         updatesDir.listFiles()?.forEach { runCatching { it.delete() } }
         val targetApk = File(updatesDir, "together-update.apk")
 
-        val downloadReq = Request.Builder()
-            .url(release.apkDownloadUrl)
-            .cacheControl(CacheControl.FORCE_NETWORK)
-            .header("User-Agent", "TogetherP2P/$currentVersion")
-            .build()
-
-        val downloaded = runCatching {
-            client.newCall(downloadReq).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    error("Ошибка загрузки APK: HTTP ${resp.code}")
-                }
-                val body = resp.body ?: error("Пустой ответ от сервера релизов")
-                val total = body.contentLength().coerceAtLeast(release.apkSizeBytes).coerceAtLeast(1L)
-                body.byteStream().use { input ->
-                    FileOutputStream(targetApk).use { out ->
-                        val buf = ByteArray(16_384)
-                        var copied = 0L
-                        var lastPct = -1
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                            copied += n
-                            val pct = ((copied * 100L) / total).toInt().coerceIn(0, 100)
-                            if (pct != lastPct && pct % 2 == 0) {
-                                lastPct = pct
-                                _state.value = UpdateState.Downloading(pct, release)
-                            }
-                        }
-                    }
-                }
-                true
+        val wakeLock = runCatching {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Together:ApkUpdate")?.apply {
+                setReferenceCounted(false)
+                acquire(20L * 60_000L)
             }
+        }.getOrNull()
+
+        val downloaded = try {
+            downloader.downloadFile(
+                url = release.apkDownloadUrl,
+                expectedSizeHint = release.apkSizeBytes,
+                userAgent = "TogetherP2P/$currentVersion",
+                targetFile = targetApk,
+                onProgress = { progress ->
+                    _state.value = UpdateState.Downloading(
+                        progressPct = progress.progressPct,
+                        release = release,
+                        downloadedBytes = progress.downloadedBytes,
+                        totalBytes = progress.totalBytes,
+                        speedBytesPerSec = progress.speedBytesPerSec,
+                    )
+                },
+            )
+            Result.success(true)
+        } catch (cancel: CancellationException) {
+            runCatching { targetApk.delete() }
+            if (_state.value is UpdateState.Downloading) {
+                _state.value = UpdateState.Available(release)
+            }
+            throw cancel
+        } catch (err: Throwable) {
+            Result.failure<Boolean>(err)
+        } finally {
+            runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
         }
 
         if (downloaded.isFailure) {

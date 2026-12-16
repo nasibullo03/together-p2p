@@ -23,6 +23,7 @@ import dev.together.p2p.updater.GitHubReleaseInfo
 import dev.together.p2p.updater.UpdateState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -169,10 +170,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private var downloadJob: Job? = null
+
     fun downloadUpdate(release: GitHubReleaseInfo) {
-        viewModelScope.launch {
+        downloadJob?.cancel()
+        downloadJob = viewModelScope.launch {
             updater.downloadAndVerify(release)
         }
+    }
+
+    fun cancelUpdateDownload() {
+        downloadJob?.cancel()
+        downloadJob = null
     }
 
     fun installReadyUpdate(context: Context) {

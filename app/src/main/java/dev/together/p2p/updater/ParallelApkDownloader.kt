@@ -1,0 +1,427 @@
+package dev.together.p2p.updater
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import okhttp3.CacheControl
+import okhttp3.ConnectionPool
+import okhttp3.Dns
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+data class DownloadProgress(
+    val downloadedBytes: Long,
+    val totalBytes: Long,
+    val speedBytesPerSec: Long,
+) {
+    val progressPct: Int
+        get() = if (totalBytes > 0L) {
+            ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+        } else {
+            0
+        }
+}
+
+private data class ByteChunk(
+    val start: Long,
+    val endInclusive: Long,
+)
+
+private data class ProbeResult(
+    val finalUrl: String,
+    val supportsRange: Boolean,
+    val totalBytes: Long,
+)
+
+/**
+ * Multi-connection HTTP/1.1 Range APK downloader tuned for high-RTT mobile networks.
+ *
+ * Uses HTTP/1.1 + IPv4-first DNS + parallel byte ranges to avoid HTTP/2 single-flow
+ * congestion stalls, falling back to single-stream download when the origin does not
+ * advertise 206 Partial Content.
+ */
+class ParallelApkDownloader(
+    private val chunkSizeBytes: Long = DEFAULT_CHUNK_SIZE_BYTES,
+    private val maxConcurrency: Int = DEFAULT_MAX_CONCURRENCY,
+    private val minSegmentedBytes: Long = DEFAULT_MIN_SEGMENTED_BYTES,
+    private val maxChunkRetries: Int = DEFAULT_MAX_CHUNK_RETRIES,
+    private val progressIntervalMs: Long = DEFAULT_PROGRESS_INTERVAL_MS,
+) {
+    private val ipv4FirstDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> =
+            InetAddress.getAllByName(hostname).sortedBy { it is Inet6Address }
+    }
+
+    private val client = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .dns(ipv4FirstDns)
+        .connectionPool(ConnectionPool(maxConcurrency.coerceAtLeast(6) + 2, 2, TimeUnit.MINUTES))
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    suspend fun downloadFile(
+        url: String,
+        expectedSizeHint: Long,
+        userAgent: String,
+        targetFile: File,
+        onProgress: (DownloadProgress) -> Unit,
+    ) {
+        val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
+        partFile.delete()
+        try {
+            val probeReq = Request.Builder()
+                .url(url)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("User-Agent", userAgent)
+                .header("Accept-Encoding", "identity")
+                .header("Range", "bytes=0-0")
+                .build()
+
+            var probeResult: ProbeResult? = null
+            client.newCall(probeReq).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IOException("Ошибка загрузки APK: HTTP ${resp.code}")
+                }
+                val finalUrl = resp.request.url.toString()
+                if (resp.code == 206) {
+                    val total = parseContentRangeTotal(resp.header("Content-Range"))
+                        .takeIf { it > 0L }
+                        ?: expectedSizeHint.coerceAtLeast(0L)
+                    resp.body?.bytes()
+                    probeResult = ProbeResult(finalUrl = finalUrl, supportsRange = total > 0L, totalBytes = total)
+                } else {
+                    // Server ignored Range -> reuse this open 200 OK body directly instead of reopening
+                    val bodyTotal = resp.body?.contentLength()?.takeIf { it > 0L }
+                        ?: expectedSizeHint.coerceAtLeast(0L)
+                    streamSingleResponse(
+                        response = resp,
+                        totalBytes = bodyTotal,
+                        targetFile = partFile,
+                        onProgress = onProgress,
+                    )
+                    probeResult = null
+                }
+            }
+
+            val probe = probeResult
+            if (probe != null) {
+                if (probe.supportsRange && probe.totalBytes >= minSegmentedBytes) {
+                    downloadSegmented(
+                        initialUrl = url,
+                        initialFinalUrl = probe.finalUrl,
+                        totalBytes = probe.totalBytes,
+                        targetFile = partFile,
+                        userAgent = userAgent,
+                        onProgress = onProgress,
+                    )
+                } else {
+                    downloadSingleGet(
+                        url = probe.finalUrl,
+                        expectedSizeHint = maxOf(probe.totalBytes, expectedSizeHint),
+                        userAgent = userAgent,
+                        targetFile = partFile,
+                        onProgress = onProgress,
+                    )
+                }
+            }
+
+            if (targetFile.exists()) {
+                targetFile.delete()
+            }
+            if (!partFile.renameTo(targetFile)) {
+                partFile.copyTo(targetFile, overwrite = true)
+                partFile.delete()
+            }
+        } catch (t: Throwable) {
+            partFile.delete()
+            if (t is CancellationException) throw t
+            throw t
+        }
+    }
+
+    private suspend fun downloadSegmented(
+        initialUrl: String,
+        initialFinalUrl: String,
+        totalBytes: Long,
+        targetFile: File,
+        userAgent: String,
+        onProgress: (DownloadProgress) -> Unit,
+    ) {
+        RandomAccessFile(targetFile, "rw").use { raf ->
+            raf.setLength(totalBytes)
+        }
+
+        val chunks = buildChunks(totalBytes, chunkSizeBytes.coerceAtLeast(16_384L))
+        val nextChunkIndex = AtomicInteger(0)
+        val downloaded = AtomicLong(0L)
+        val resolvedUrlRef = AtomicReference(initialFinalUrl)
+
+        val progressTracker = SpeedTracker(progressIntervalMs)
+        progressTracker.maybeSample(0L, totalBytes, force = true)?.let(onProgress)
+
+        FileChannel.open(targetFile.toPath(), StandardOpenOption.WRITE).use { channel ->
+            coroutineScope {
+                val workerCount = maxConcurrency.coerceAtLeast(1).coerceAtMost(chunks.size)
+                repeat(workerCount) {
+                    launch(Dispatchers.IO) {
+                        val buf = ByteArray(IO_BUFFER_SIZE)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val idx = nextChunkIndex.getAndIncrement()
+                            if (idx >= chunks.size) break
+                            val chunk = chunks[idx]
+                            val updatedUrl = downloadChunkWithRetry(
+                                initialUrl = initialUrl,
+                                currentFinalUrl = resolvedUrlRef.get(),
+                                chunk = chunk,
+                                totalBytes = totalBytes,
+                                channel = channel,
+                                userAgent = userAgent,
+                                buffer = buf,
+                                onBytesWritten = { count ->
+                                    val nowBytes = downloaded.addAndGet(count).coerceIn(0L, totalBytes)
+                                    progressTracker.maybeSample(nowBytes, totalBytes, force = false)?.let(onProgress)
+                                },
+                                onResolveRefresh = { refreshed -> resolvedUrlRef.set(refreshed) },
+                            )
+                            resolvedUrlRef.set(updatedUrl)
+                        }
+                    }
+                }
+            }
+            channel.force(false)
+        }
+
+        if (targetFile.length() != totalBytes) {
+            throw IOException("Неполный файл обновления: ${targetFile.length()} из $totalBytes байт")
+        }
+        progressTracker.maybeSample(totalBytes, totalBytes, force = true)?.let(onProgress)
+    }
+
+    private suspend fun downloadChunkWithRetry(
+        initialUrl: String,
+        currentFinalUrl: String,
+        chunk: ByteChunk,
+        totalBytes: Long,
+        channel: FileChannel,
+        userAgent: String,
+        buffer: ByteArray,
+        onBytesWritten: (Long) -> Unit,
+        onResolveRefresh: (String) -> Unit,
+    ): String {
+        var activeUrl = currentFinalUrl
+        var chunkOffset = 0L
+        val chunkLength = chunk.endInclusive - chunk.start + 1L
+        var lastError: Throwable? = null
+
+        for (attempt in 0..maxChunkRetries) {
+            currentCoroutineContext().ensureActive()
+            val reqStart = chunk.start + chunkOffset
+            if (reqStart > chunk.endInclusive) return activeUrl
+
+            val attemptResult = runCatching {
+                val req = Request.Builder()
+                    .url(activeUrl)
+                    .cacheControl(CacheControl.FORCE_NETWORK)
+                    .header("User-Agent", userAgent)
+                    .header("Accept-Encoding", "identity")
+                    .header("Range", "bytes=$reqStart-${chunk.endInclusive}")
+                    .build()
+
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code == 403 || resp.code == 410) {
+                        // Signed GitHub CDN URL may have expired; refresh from origin once before throwing
+                        activeUrl = refreshRedirectUrl(initialUrl, userAgent)
+                        onResolveRefresh(activeUrl)
+                        throw IOException("CDN URL обновлен после HTTP ${resp.code}")
+                    }
+                    val validSingle = chunk.start == 0L && chunk.endInclusive == totalBytes - 1L && resp.code == 200
+                    if (resp.code != 206 && !validSingle) {
+                        throw IOException("Ошибка сегмента ${chunk.start}-${chunk.endInclusive}: HTTP ${resp.code}")
+                    }
+                    val body = resp.body ?: throw IOException("Пустой ответ сегмента")
+                    val expectedSlice = chunk.endInclusive - reqStart + 1L
+                    var readThisAttempt = 0L
+                    body.byteStream().use { input ->
+                        while (readThisAttempt < expectedSlice) {
+                            currentCoroutineContext().ensureActive()
+                            val toRead = minOf(buffer.size.toLong(), expectedSlice - readThisAttempt).toInt()
+                            val n = input.read(buffer, 0, toRead)
+                            if (n <= 0) break
+                            writeFully(channel, buffer, n, reqStart + readThisAttempt)
+                            readThisAttempt += n
+                            chunkOffset += n
+                            onBytesWritten(n.toLong())
+                        }
+                    }
+                    if (chunkOffset < chunkLength) {
+                        throw IOException("Преждевременный конец сегмента: $chunkOffset из $chunkLength байт")
+                    }
+                }
+            }
+
+            if (attemptResult.isSuccess) return activeUrl
+            val err = attemptResult.exceptionOrNull()!!
+            if (err is CancellationException) throw err
+            lastError = err
+        }
+
+        throw IOException(
+            "Не удалось загрузить часть обновления: ${lastError?.localizedMessage ?: "сетевая ошибка"}",
+            lastError,
+        )
+    }
+
+    private fun refreshRedirectUrl(url: String, userAgent: String): String {
+        val req = Request.Builder()
+            .url(url)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .header("User-Agent", userAgent)
+            .header("Range", "bytes=0-0")
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IOException("Ошибка обновления ссылки APK: HTTP ${resp.code}")
+            return resp.request.url.toString()
+        }
+    }
+
+    private suspend fun downloadSingleGet(
+        url: String,
+        expectedSizeHint: Long,
+        userAgent: String,
+        targetFile: File,
+        onProgress: (DownloadProgress) -> Unit,
+    ) {
+        val req = Request.Builder()
+            .url(url)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .header("User-Agent", userAgent)
+            .header("Accept-Encoding", "identity")
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("Ошибка загрузки APK: HTTP ${resp.code}")
+            }
+            val total = resp.body?.contentLength()?.takeIf { it > 0L } ?: expectedSizeHint.coerceAtLeast(0L)
+            streamSingleResponse(resp, total, targetFile, onProgress)
+        }
+    }
+
+    private suspend fun streamSingleResponse(
+        response: Response,
+        totalBytes: Long,
+        targetFile: File,
+        onProgress: (DownloadProgress) -> Unit,
+    ) {
+        val body = response.body ?: throw IOException("Пустой ответ от сервера релизов")
+        val resolvedTotal = body.contentLength().takeIf { it > 0L } ?: totalBytes.coerceAtLeast(0L)
+        val tracker = SpeedTracker(progressIntervalMs)
+        tracker.maybeSample(0L, resolvedTotal, force = true)?.let(onProgress)
+        var copied = 0L
+
+        body.byteStream().use { input ->
+            FileOutputStream(targetFile).use { out ->
+                val buf = ByteArray(IO_BUFFER_SIZE)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    copied += n
+                    tracker.maybeSample(copied, maxOf(resolvedTotal, copied), force = false)?.let(onProgress)
+                }
+            }
+        }
+        tracker.maybeSample(copied, maxOf(resolvedTotal, copied), force = true)?.let(onProgress)
+    }
+
+    private class SpeedTracker(private val intervalMs: Long) {
+        private val lock = Any()
+        private val startNs = System.nanoTime()
+        private var lastReportMs = 0L
+        private var lastSpeedNs = startNs
+        private var lastSpeedBytes = 0L
+        private var smoothedBps = 0L
+
+        fun maybeSample(bytesNow: Long, totalBytes: Long, force: Boolean): DownloadProgress? = synchronized(lock) {
+            val nowMs = System.currentTimeMillis()
+            if (!force && intervalMs > 0L && (nowMs - lastReportMs) < intervalMs) {
+                return@synchronized null
+            }
+            lastReportMs = nowMs
+            val nowNs = System.nanoTime()
+            val dtNs = nowNs - lastSpeedNs
+            if (dtNs >= 400_000_000L) {
+                val deltaBytes = (bytesNow - lastSpeedBytes).coerceAtLeast(0L)
+                val instantBps = (deltaBytes * 1_000_000_000L) / dtNs
+                smoothedBps = if (smoothedBps == 0L) instantBps else ((instantBps * 35L + smoothedBps * 65L) / 100L)
+                lastSpeedNs = nowNs
+                lastSpeedBytes = bytesNow
+            } else if (smoothedBps == 0L && nowNs > startNs && bytesNow > 0L) {
+                smoothedBps = (bytesNow * 1_000_000_000L) / (nowNs - startNs).coerceAtLeast(1L)
+            }
+            DownloadProgress(
+                downloadedBytes = bytesNow,
+                totalBytes = totalBytes,
+                speedBytesPerSec = smoothedBps,
+            )
+        }
+    }
+
+    private fun writeFully(channel: FileChannel, bytes: ByteArray, length: Int, fileOffset: Long) {
+        val buf = ByteBuffer.wrap(bytes, 0, length)
+        var pos = fileOffset
+        while (buf.hasRemaining()) {
+            val written = channel.write(buf, pos)
+            if (written <= 0) throw IOException("Не удалось записать данные обновления на диск")
+            pos += written
+        }
+    }
+
+    private fun buildChunks(totalBytes: Long, segmentSize: Long): List<ByteChunk> {
+        val chunks = ArrayList<ByteChunk>(((totalBytes + segmentSize - 1L) / segmentSize).toInt().coerceAtLeast(1))
+        var start = 0L
+        while (start < totalBytes) {
+            val end = (start + segmentSize - 1L).coerceAtMost(totalBytes - 1L)
+            chunks += ByteChunk(start = start, endInclusive = end)
+            start = end + 1L
+        }
+        return chunks
+    }
+
+    private fun parseContentRangeTotal(headerValue: String?): Long {
+        if (headerValue.isNullOrBlank()) return -1L
+        val totalPart = headerValue.substringAfter('/', missingDelimiterValue = "").trim()
+        return totalPart.toLongOrNull() ?: -1L
+    }
+
+    companion object {
+        const val DEFAULT_CHUNK_SIZE_BYTES = 2L * 1024L * 1024L
+        const val DEFAULT_MAX_CONCURRENCY = 6
+        const val DEFAULT_MIN_SEGMENTED_BYTES = 512L * 1024L
+        const val DEFAULT_MAX_CHUNK_RETRIES = 3
+        const val DEFAULT_PROGRESS_INTERVAL_MS = 250L
+        private const val IO_BUFFER_SIZE = 65_536
+    }
+}

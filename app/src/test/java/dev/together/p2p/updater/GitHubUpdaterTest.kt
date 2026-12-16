@@ -217,4 +217,187 @@ class GitHubUpdaterTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun selectsMatchingDeviceAbiApkWithoutConfusingX86WithX86_64AndFallsBackToUniversal() {
+        val multiAbiJson = """
+            {
+              "tag_name": "v1.4.0",
+              "name": "Together P2P 1.4.0",
+              "html_url": "https://github.com/nasibullo03/together-p2p/releases/tag/v1.4.0",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                { "name": "together-p2p-play-release.apk", "size": 52000000, "browser_download_url": "https://example.com/play.apk" },
+                { "name": "together-p2p-github-x86_64-release.apk", "size": 62000000, "browser_download_url": "https://example.com/x86_64.apk" },
+                { "name": "together-p2p-github-armeabi-v7a-release.apk", "size": 51000000, "browser_download_url": "https://example.com/armv7.apk" },
+                { "name": "together-p2p-github-arm64-v8a-release.apk", "size": 58000000, "browser_download_url": "https://example.com/arm64.apk" },
+                { "name": "together-p2p-github-release.apk", "size": 183000000, "browser_download_url": "https://example.com/universal.apk" }
+              ]
+            }
+        """.trimIndent()
+
+        val arm64 = GitHubReleaseParser.parseLatestRelease(multiAbiJson, preferredAbis = listOf("arm64-v8a", "armeabi-v7a"))
+        assertEquals("together-p2p-github-arm64-v8a-release.apk", arm64?.apkAssetName)
+
+        val armv7 = GitHubReleaseParser.parseLatestRelease(multiAbiJson, preferredAbis = listOf("armeabi-v7a"))
+        assertEquals("together-p2p-github-armeabi-v7a-release.apk", armv7?.apkAssetName)
+
+        // 32-bit "x86" must NOT match "x86_64" -> must select universal fallback
+        val x86Fallback = GitHubReleaseParser.parseLatestRelease(multiAbiJson, preferredAbis = listOf("x86"))
+        assertEquals("together-p2p-github-release.apk", x86Fallback?.apkAssetName)
+
+        val webHtml = """
+            <a href="/nasibullo03/together-p2p/releases/download/v1.4.0/together-p2p-github-x86_64-release.apk">x86_64</a>
+            <a href="/nasibullo03/together-p2p/releases/download/v1.4.0/together-p2p-github-arm64-v8a-release.apk">arm64</a>
+            <a href="/nasibullo03/together-p2p/releases/download/v1.4.0/together-p2p-github-release.apk">universal</a>
+        """.trimIndent()
+        val webArm64 = GitHubReleaseParser.parseWebExpandedAssets(
+            repo = "nasibullo03/together-p2p",
+            tagName = "v1.4.0",
+            expandedAssetsHtml = webHtml,
+            preferredAbis = listOf("arm64-v8a"),
+        )
+        assertEquals("together-p2p-github-arm64-v8a-release.apk", webArm64?.apkAssetName)
+    }
+
+    @Test
+    fun parallelDownloaderUsesMultipleRangeRequestsAndRetriesTransientChunkFailure() = kotlinx.coroutines.test.runTest {
+        val payload = ByteArray(140 * 1024) { i -> ((i * 31 + 7) and 0xFF).toByte() }
+        val rangeCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val injectedChunkFailure = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = java.util.concurrent.Executors.newCachedThreadPool()
+        val baseUrl = "http://127.0.0.1:${server.address.port}"
+
+        server.createContext("/releases/download/v1.4.0/app.apk") { ex ->
+            ex.responseHeaders.add("Location", "$baseUrl/cdn/app.apk")
+            ex.sendResponseHeaders(302, -1)
+            ex.close()
+        }
+        server.createContext("/cdn/app.apk") { ex ->
+            val rangeHeader = ex.requestHeaders.getFirst("Range")
+            if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                val spec = rangeHeader.removePrefix("bytes=").split("-")
+                val start = spec[0].toInt()
+                val end = (spec.getOrNull(1)?.takeIf { it.isNotBlank() }?.toInt() ?: (payload.size - 1))
+                    .coerceAtMost(payload.size - 1)
+                if (start > 0 && injectedChunkFailure.compareAndSet(false, true)) {
+                    val err = "transient".toByteArray()
+                    ex.sendResponseHeaders(500, err.size.toLong())
+                    ex.responseBody.use { it.write(err) }
+                    return@createContext
+                }
+                rangeCalls.incrementAndGet()
+                val len = end - start + 1
+                ex.responseHeaders.add("Content-Range", "bytes $start-$end/${payload.size}")
+                ex.responseHeaders.add("Accept-Ranges", "bytes")
+                ex.sendResponseHeaders(206, len.toLong())
+                ex.responseBody.use { it.write(payload, start, len) }
+            } else {
+                ex.sendResponseHeaders(200, payload.size.toLong())
+                ex.responseBody.use { it.write(payload) }
+            }
+        }
+        server.start()
+
+        val outFile = kotlin.io.path.createTempFile("parallel-test", ".apk").toFile()
+        try {
+            val downloader = ParallelApkDownloader(
+                chunkSizeBytes = 32 * 1024L,
+                maxConcurrency = 4,
+                minSegmentedBytes = 40 * 1024L,
+                maxChunkRetries = 2,
+                progressIntervalMs = 0L,
+            )
+            val snapshots = mutableListOf<DownloadProgress>()
+            downloader.downloadFile(
+                url = "$baseUrl/releases/download/v1.4.0/app.apk",
+                expectedSizeHint = payload.size.toLong(),
+                userAgent = "TogetherTest/1.0",
+                targetFile = outFile,
+                onProgress = { snapshots += it },
+            )
+
+            assertTrue("Expected >= 4 range calls, got ${rangeCalls.get()}", rangeCalls.get() >= 4)
+            assertTrue("Expected failure injection to trigger and recover", injectedChunkFailure.get())
+            assertTrue(snapshots.isNotEmpty())
+            assertEquals(payload.size.toLong(), outFile.length())
+            assertTrue(payload.contentEquals(outFile.readBytes()))
+        } finally {
+            outFile.delete()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun parallelDownloaderFallsBackToSingleStreamWithoutRangeSupport() = kotlinx.coroutines.test.runTest {
+        val payload = ByteArray(90 * 1024) { i -> ((i * 17 + 3) and 0xFF).toByte() }
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val baseUrl = "http://127.0.0.1:${server.address.port}"
+
+        server.createContext("/direct.apk") { ex ->
+            ex.sendResponseHeaders(200, payload.size.toLong())
+            ex.responseBody.use { it.write(payload) }
+        }
+        server.start()
+
+        val outFile = kotlin.io.path.createTempFile("single-fallback", ".apk").toFile()
+        try {
+            val downloader = ParallelApkDownloader(
+                chunkSizeBytes = 32 * 1024L,
+                maxConcurrency = 4,
+                minSegmentedBytes = 40 * 1024L,
+                progressIntervalMs = 0L,
+            )
+            downloader.downloadFile(
+                url = "$baseUrl/direct.apk",
+                expectedSizeHint = payload.size.toLong(),
+                userAgent = "TogetherTest/1.0",
+                targetFile = outFile,
+                onProgress = {},
+            )
+            assertEquals(payload.size.toLong(), outFile.length())
+            assertTrue(payload.contentEquals(outFile.readBytes()))
+        } finally {
+            outFile.delete()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun formatsDownloadStatusWithMegabytesAndSpeedCleanly() {
+        val release = GitHubReleaseInfo(
+            tagName = "v1.4.0",
+            title = "v1.4.0",
+            notes = "",
+            htmlUrl = "https://example.com",
+            apkAssetName = "app.apk",
+            apkDownloadUrl = "https://example.com/app.apk",
+            apkSizeBytes = 58L * 1024L * 1024L,
+            checksumAssetUrl = null,
+        )
+        val statusFast = formatDownloadStatus(
+            UpdateState.Downloading(
+                progressPct = 50,
+                release = release,
+                downloadedBytes = 29L * 1024L * 1024L,
+                totalBytes = 58L * 1024L * 1024L,
+                speedBytesPerSec = 1_536L * 1024L, // 1.5 MB/s
+            )
+        )
+        assertEquals("Загрузка v1.4.0: 50% · 29.0 / 58.0 МБ · 1.5 МБ/с", statusFast)
+
+        val statusStarting = formatDownloadStatus(
+            UpdateState.Downloading(
+                progressPct = 0,
+                release = release,
+                downloadedBytes = 0L,
+                totalBytes = 58L * 1024L * 1024L,
+                speedBytesPerSec = 0L,
+            )
+        )
+        assertEquals("Загрузка v1.4.0: соединение… (58.0 МБ)", statusStarting)
+    }
 }

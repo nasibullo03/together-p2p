@@ -49,8 +49,10 @@ import dev.together.p2p.storage.AppSettings
 import dev.together.p2p.storage.StoredBridgeMode
 import dev.together.p2p.ui.AppDestination
 import dev.together.p2p.ui.AppUiState
+import dev.together.p2p.ui.components.UpdateDownloadProgress
 import dev.together.p2p.updater.GitHubReleaseInfo
 import dev.together.p2p.updater.UpdateState
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -62,6 +64,7 @@ fun SettingsScreen(
     onNavigate: (AppDestination) -> Unit,
     onCheckUpdates: () -> Unit,
     onDownloadUpdate: (GitHubReleaseInfo) -> Unit,
+    onCancelDownload: () -> Unit = {},
     onInstallReadyUpdate: () -> Unit,
     onOpenInstallSettings: () -> Unit,
     onWipeHistory: () -> Unit,
@@ -372,17 +375,19 @@ fun SettingsScreen(
                             onClick = { onDownloadUpdate(up.release) },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("Скачать и установить ${up.release.tagName}")
+                            val sizeSuffix = up.release.apkSizeBytes.takeIf { it > 0L }?.let {
+                                String.format(Locale.US, " (%.1f МБ)", it / (1024.0 * 1024.0))
+                            }.orEmpty()
+                            Text("Скачать и установить ${up.release.tagName}$sizeSuffix")
                         }
                         is UpdateState.Downloading -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = "Загрузка ${up.release.tagName}: ${up.progressPct}%",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                            LinearProgressIndicator(
-                                progress = { up.progressPct / 100f },
+                            UpdateDownloadProgress(state = up)
+                            OutlinedButton(
+                                onClick = onCancelDownload,
                                 modifier = Modifier.fillMaxWidth(),
-                            )
+                            ) {
+                                Text("Отменить загрузку")
+                            }
                         }
                         is UpdateState.ReadyToInstall -> Button(
                             onClick = onInstallReadyUpdate,

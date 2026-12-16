@@ -1,5 +1,6 @@
 package dev.together.p2p.updater
 
+import android.os.Build
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
@@ -40,21 +41,32 @@ object GitHubReleaseParser {
     private val versionTokenRegex = Regex("(\\d+(?:\\.\\d+)*)")
     private val hrefRegex = Regex("""href=["']([^"']+/releases/download/[^"']+)["']""")
 
-    fun parseLatestRelease(rawJson: String): GitHubReleaseInfo? {
+    private val knownAbiTokens = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+
+    fun defaultSupportedAbis(): List<String> =
+        runCatching { Build.SUPPORTED_ABIS?.toList() }.getOrNull().orEmpty()
+
+    fun parseLatestRelease(
+        rawJson: String,
+        preferredAbis: List<String> = defaultSupportedAbis(),
+    ): GitHubReleaseInfo? {
         val dto = runCatching {
             json.decodeFromString(RawReleaseDto.serializer(), rawJson)
         }.getOrNull() ?: return null
-        return toReleaseInfo(dto)
+        return toReleaseInfo(dto, preferredAbis)
     }
 
-    fun parseHighestValidReleaseFromList(rawJson: String): GitHubReleaseInfo? {
+    fun parseHighestValidReleaseFromList(
+        rawJson: String,
+        preferredAbis: List<String> = defaultSupportedAbis(),
+    ): GitHubReleaseInfo? {
         val list = runCatching {
             json.decodeFromString(ListSerializer(RawReleaseDto.serializer()), rawJson)
         }.getOrNull() ?: return null
         return list
             .asSequence()
             .filter { !it.draft && !it.prerelease && !isPreReleaseTag(it.tagName) }
-            .mapNotNull(::toReleaseInfo)
+            .mapNotNull { toReleaseInfo(it, preferredAbis) }
             .maxWithOrNull { a, b -> compareVersions(a.tagName, b.tagName) }
     }
 
@@ -62,6 +74,7 @@ object GitHubReleaseParser {
         repo: String,
         tagName: String,
         expandedAssetsHtml: String,
+        preferredAbis: List<String> = defaultSupportedAbis(),
     ): GitHubReleaseInfo? {
         val cleanTag = tagName.trim()
         if (cleanTag.isBlank() || isPreReleaseTag(cleanTag)) return null
@@ -84,7 +97,7 @@ object GitHubReleaseParser {
                 downloadUrl = url,
             )
         }
-        val preferredApk = selectPreferredApk(candidates) ?: return null
+        val preferredApk = selectPreferredApk(candidates, preferredAbis) ?: return null
         val checksumUrl = selectChecksumUrl(candidates)
         return GitHubReleaseInfo(
             tagName = cleanTag,
@@ -129,9 +142,9 @@ object GitHubReleaseParser {
         return null
     }
 
-    private fun toReleaseInfo(dto: RawReleaseDto): GitHubReleaseInfo? {
+    private fun toReleaseInfo(dto: RawReleaseDto, preferredAbis: List<String>): GitHubReleaseInfo? {
         if (dto.draft || dto.prerelease || dto.tagName.isBlank()) return null
-        val preferredApk = selectPreferredApk(dto.assets) ?: return null
+        val preferredApk = selectPreferredApk(dto.assets, preferredAbis) ?: return null
         val checksumUrl = selectChecksumUrl(dto.assets)
         return GitHubReleaseInfo(
             tagName = dto.tagName.trim(),
@@ -145,13 +158,31 @@ object GitHubReleaseParser {
         )
     }
 
-    private fun selectPreferredApk(assets: List<RawAssetDto>): RawAssetDto? {
-        val apkCandidates = assets.filter {
-            it.name.endsWith(".apk", ignoreCase = true) && it.downloadUrl.startsWith("https://")
+    private fun selectPreferredApk(assets: List<RawAssetDto>, preferredAbis: List<String>): RawAssetDto? {
+        val validApks = assets.filter {
+            it.name.endsWith(".apk", ignoreCase = true) &&
+                it.downloadUrl.startsWith("https://") &&
+                !it.name.contains("debug", ignoreCase = true) &&
+                !it.name.contains("unsigned", ignoreCase = true)
         }
-        return apkCandidates.firstOrNull { it.name.contains("github", ignoreCase = true) }
-            ?: apkCandidates.firstOrNull { !it.name.contains("play", ignoreCase = true) }
-            ?: apkCandidates.firstOrNull()
+        val nonPlay = validApks.filter { !it.name.contains("play", ignoreCase = true) }
+        val pool = nonPlay.ifEmpty { validApks }
+        val githubPool = pool.filter { it.name.contains("github", ignoreCase = true) }.ifEmpty { pool }
+
+        for (abi in preferredAbis) {
+            val abiMatch = githubPool.firstOrNull { matchesAbiToken(it.name, abi) }
+            if (abiMatch != null) return abiMatch
+        }
+
+        return githubPool.firstOrNull { it.name.contains("universal", ignoreCase = true) }
+            ?: githubPool.firstOrNull { asset -> knownAbiTokens.none { abi -> matchesAbiToken(asset.name, abi) } }
+            ?: githubPool.firstOrNull()
+    }
+
+    private fun matchesAbiToken(assetName: String, abi: String): Boolean {
+        if (abi.isBlank()) return false
+        val pattern = Regex("(^|[-_. ])${Regex.escape(abi)}(?!_?64)($|[-_. ])", RegexOption.IGNORE_CASE)
+        return pattern.containsMatchIn(assetName)
     }
 
     private fun selectChecksumUrl(assets: List<RawAssetDto>): String? =

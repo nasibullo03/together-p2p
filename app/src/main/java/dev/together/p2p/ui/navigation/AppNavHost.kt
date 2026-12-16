@@ -6,7 +6,12 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import dev.together.p2p.ui.components.UpdateDownloadProgress
 import dev.together.p2p.BuildConfig
 import dev.together.p2p.ui.AppDestination
 import dev.together.p2p.ui.AppStrings
@@ -81,6 +86,9 @@ fun AppNavHost(
     }
 
     if (BuildConfig.ENABLE_SELF_UPDATE) {
+        var downloadDialogMinimized by remember(state.updateState is UpdateState.Downloading) {
+            mutableStateOf(false)
+        }
         when (val up = state.updateState) {
             is UpdateState.Available -> AlertDialog(
                 onDismissRequest = { viewModel.dismissUpdatePrompt() },
@@ -103,6 +111,23 @@ fun AppNavHost(
                     }
                 },
             )
+            is UpdateState.Downloading -> if (state.destination != AppDestination.SETTINGS && !downloadDialogMinimized) {
+                AlertDialog(
+                    onDismissRequest = { downloadDialogMinimized = true },
+                    title = { Text("Обновление ${up.release.tagName}") },
+                    text = { UpdateDownloadProgress(state = up) },
+                    confirmButton = {
+                        TextButton(onClick = { downloadDialogMinimized = true }) {
+                            Text("Свернуть")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { viewModel.cancelUpdateDownload() }) {
+                            Text("Отмена")
+                        }
+                    },
+                )
+            }
             is UpdateState.ReadyToInstall -> AlertDialog(
                 onDismissRequest = { viewModel.dismissUpdatePrompt() },
                 title = { Text("Обновление ${up.release.tagName} готово") },
@@ -231,6 +256,7 @@ fun AppNavHost(
                 onNavigate = { target -> coordinator.navigate(target) },
                 onCheckUpdates = { viewModel.checkForUpdatesNow() },
                 onDownloadUpdate = { rel -> viewModel.downloadUpdate(rel) },
+                onCancelDownload = { viewModel.cancelUpdateDownload() },
                 onInstallReadyUpdate = { viewModel.installReadyUpdate(context) },
                 onOpenInstallSettings = { viewModel.openInstallPermissionSettings(context) },
                 onWipeHistory = { viewModel.wipeHistoryNow() },

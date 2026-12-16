@@ -88,7 +88,8 @@ android {
     }
 
     val isBundleBuild = gradle.startParameter.taskNames.any { it.contains("bundle", ignoreCase = true) }
-    if (!isBundleBuild) {
+    val isReleaseApkBuild = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
+    if (!isBundleBuild && isReleaseApkBuild) {
         splits {
             abi {
                 isEnable = true

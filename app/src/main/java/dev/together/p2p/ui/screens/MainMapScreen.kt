@@ -99,6 +99,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.together.p2p.location.GeoMath
+import dev.together.p2p.location.RomanticStatsCalculator
 import dev.together.p2p.location.TrackingMode
 import dev.together.p2p.map.DistanceFormatter
 import dev.together.p2p.map.GoogleMapsOption
@@ -107,6 +108,7 @@ import dev.together.p2p.map.HistoryRouteOverlay
 import dev.together.p2p.map.LatLngPair
 import dev.together.p2p.map.MapCameraTarget
 import dev.together.p2p.map.MapMarkerData
+import dev.together.p2p.map.MapPlacePin
 import dev.together.p2p.map.MapProvider
 import dev.together.p2p.map.MapProximityPolicy
 import dev.together.p2p.map.PartnerMapView
@@ -150,12 +152,20 @@ fun MainMapScreen(
     onOpenSettings: () -> Unit,
     onOpenPairing: () -> Unit,
     modifier: Modifier = Modifier,
+    onToggleHistoryExpanded: () -> Unit = {},
+    onUpdateSelfMoodNote: (emoji: String, text: String, ttlHours: Int) -> Unit = { _, _, _ -> },
+    onClearSelfMoodNote: () -> Unit = {},
+    onSaveSharedPlace: (name: String, emoji: String, lat: Double, lng: Double, radiusMeters: Float) -> Unit = { _, _, _, _, _ -> },
+    onDeleteSharedPlace: (String) -> Unit = {},
 ) {
     var layerMenuExpanded by remember { mutableStateOf(false) }
     var showFingerprintDialog by remember { mutableStateOf(false) }
+    var showMoodDialog by remember { mutableStateOf(false) }
+    var showPlacesDialog by remember { mutableStateOf(false) }
+    var draftPlaceLatLng by remember { mutableStateOf<Pair<Double, Double>?>(null) }
     var showRoutesOnMap by remember { mutableStateOf(false) }
-    var historyExpanded by remember { mutableStateOf(false) }
     var cameraTarget by remember { mutableStateOf(MapCameraTarget.BOTH) }
+    var cameraFocusPoint by remember { mutableStateOf<LatLngPair?>(null) }
     var cameraTrigger by remember { mutableIntStateOf(0) }
 
     val selfMarker = remember(state.selfLat, state.selfLng, state.selfAccuracy, state.profile, state.selfBatteryPct, state.settings.activeTrackingMode) {
@@ -171,6 +181,7 @@ fun MainMapScreen(
                 isOnline = !state.settings.appSettings.isInvisiblePaused,
                 batteryPct = state.selfBatteryPct,
                 isPaused = state.settings.appSettings.isInvisiblePaused,
+                avatarSha256 = state.profile.avatarSha256,
             )
         } else null
     }
@@ -187,6 +198,7 @@ fun MainMapScreen(
                 isOnline = state.peerConnected || state.presenceOnline,
                 batteryPct = p.batteryPct,
                 isPaused = p.isPaused,
+                avatarSha256 = p.avatarSha256,
             )
         } else null
     }
@@ -195,8 +207,6 @@ fun MainMapScreen(
         if (!showRoutesOnMap && state.historyReplayProgress == null) {
             HistoryRouteOverlay()
         } else {
-            val selfPts = state.historyPoints.filter { it.owner == HistoryOwner.SELF }
-            val partnerPts = state.historyPoints.filter { it.owner == HistoryOwner.PARTNER }
             val sortedAll = state.historyPoints.sortedBy { it.timestampUtcMs }
             val replayTs = state.historyReplayProgress?.let { prog ->
                 if (sortedAll.isNotEmpty()) {
@@ -204,19 +214,60 @@ fun MainMapScreen(
                     sortedAll[idx].timestampUtcMs
                 } else null
             }
-            val replaySelf = replayTs?.let { t ->
-                selfPts.lastOrNull { it.timestampUtcMs <= t }?.let { LatLngPair(it.lat, it.lng) }
+            val visiblePts = if (replayTs != null) {
+                sortedAll.filter { it.timestampUtcMs <= replayTs }
+            } else {
+                sortedAll
             }
-            val replayPartner = replayTs?.let { t ->
-                partnerPts.lastOrNull { it.timestampUtcMs <= t }?.let { LatLngPair(it.lat, it.lng) }
-            }
+            val selfPts = visiblePts.filter { it.owner == HistoryOwner.SELF }
+            val partnerPts = visiblePts.filter { it.owner == HistoryOwner.PARTNER }
             HistoryRouteOverlay(
                 selfSegments = MapProximityPolicy.splitRoutePolylines(selfPts),
                 partnerSegments = MapProximityPolicy.splitRoutePolylines(partnerPts),
-                replaySelfPoint = replaySelf,
-                replayPartnerPoint = replayPartner,
+                replaySelfPoint = replayTs?.let { selfPts.lastOrNull()?.let { LatLngPair(it.lat, it.lng) } },
+                replayPartnerPoint = replayTs?.let { partnerPts.lastOrNull()?.let { LatLngPair(it.lat, it.lng) } },
             )
         }
+    }
+
+    if (showMoodDialog) {
+        val cur = state.settings.appSettings
+        val activeSelfText = cur.selfMoodText.takeIf {
+            cur.selfMoodExpiresAtUtcMs == 0L || cur.selfMoodExpiresAtUtcMs > System.currentTimeMillis()
+        }.orEmpty()
+        MoodNoteDialog(
+            initialEmoji = cur.selfMoodEmoji,
+            initialText = activeSelfText,
+            onSave = onUpdateSelfMoodNote,
+            onClear = onClearSelfMoodNote,
+            onDismiss = { showMoodDialog = false },
+        )
+    }
+
+    if (showPlacesDialog) {
+        val partnerCoord = state.partnerState?.let {
+            if (it.lat != null && it.lng != null) it.lat to it.lng else null
+        }
+        val selfCoord = if (state.selfLat != null && state.selfLng != null) state.selfLat to state.selfLng else null
+        SharedPlacesDialog(
+            places = state.sharedPlaces,
+            draftLatLng = draftPlaceLatLng,
+            selfLatLng = selfCoord,
+            partnerLatLng = partnerCoord,
+            onAddPlace = { n, e, lat, lng, r ->
+                onSaveSharedPlace(n, e, lat, lng, r)
+                draftPlaceLatLng = null
+            },
+            onDeletePlace = onDeleteSharedPlace,
+            onFocusPlace = { place ->
+                cameraFocusPoint = LatLngPair(place.lat, place.lng)
+                cameraTrigger++
+            },
+            onDismiss = {
+                draftPlaceLatLng = null
+                showPlacesDialog = false
+            },
+        )
     }
 
     if (showFingerprintDialog) {
@@ -265,6 +316,18 @@ fun MainMapScreen(
     }
 
     Column(modifier = modifier.fillMaxSize()) {
+        val sharedPlacePins = remember(state.sharedPlaces) {
+            state.sharedPlaces.map { p ->
+                MapPlacePin(
+                    placeId = p.placeId,
+                    name = p.name,
+                    emoji = p.emoji,
+                    lat = p.lat,
+                    lng = p.lng,
+                    radiusMeters = p.radiusMeters,
+                )
+            }
+        }
         // Full-bleed responsive map pane taking remaining space smoothly above bottom card
         Box(
             modifier = Modifier
@@ -282,6 +345,15 @@ fun MainMapScreen(
                 cameraTrigger = cameraTrigger,
                 onTileBlockedOverTor = onTileBlockedOverTor,
                 historyOverlay = historyOverlay,
+                sharedPlaces = sharedPlacePins,
+                tileReloadTrigger = state.tileReloadTrigger,
+                cameraFocusPoint = cameraFocusPoint,
+                onMapLongClick = { lat, lng ->
+                    if (state.pairingStep == PairingStep.PAIRED) {
+                        draftPlaceLatLng = lat to lng
+                        showPlacesDialog = true
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
             )
 
@@ -330,24 +402,24 @@ fun MainMapScreen(
                                     expanded = layerMenuExpanded,
                                     onDismissRequest = { layerMenuExpanded = false },
                                 ) {
-                                    MapProvider.entries.forEach { provider ->
-                                        val selected = state.settings.mapProvider == provider
-                                        val enabled = provider != MapProvider.GOOGLE_MAPS || GoogleMapsOption.isAvailableInBuild()
-                                        DropdownMenuItem(
-                                            text = {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    RadioButton(selected = selected, onClick = null)
-                                                    Spacer(modifier = Modifier.width(6.dp))
-                                                    Text(provider.titleRu)
-                                                }
-                                            },
-                                            enabled = enabled,
-                                            onClick = {
-                                                layerMenuExpanded = false
-                                                onSelectMapProvider(provider)
-                                            },
-                                        )
-                                    }
+                                    MapProvider.entries
+                                        .filter { it != MapProvider.GOOGLE_MAPS || GoogleMapsOption.isAvailableInBuild() }
+                                        .forEach { provider ->
+                                            val selected = state.settings.mapProvider == provider
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        RadioButton(selected = selected, onClick = null)
+                                                        Spacer(modifier = Modifier.width(6.dp))
+                                                        Text(provider.titleRu)
+                                                    }
+                                                },
+                                                onClick = {
+                                                    layerMenuExpanded = false
+                                                    onSelectMapProvider(provider)
+                                                },
+                                            )
+                                        }
                                     HorizontalDivider()
                                     DropdownMenuItem(
                                         text = {
@@ -399,6 +471,15 @@ fun MainMapScreen(
                                     style = MaterialTheme.typography.titleSmall,
                                     modifier = Modifier.weight(1f),
                                 )
+                                TextButton(
+                                    onClick = {
+                                        onSendPulse(PulseType.MISS_YOU)
+                                        onDismissLoveBanner()
+                                    },
+                                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onPrimary),
+                                ) {
+                                    Text("Ответить ❤️", maxLines = 1, softWrap = false, fontSize = 12.sp)
+                                }
                                 IconButton(onClick = onDismissLoveBanner, modifier = Modifier.size(28.dp)) {
                                     Icon(
                                         Icons.Outlined.Close,
@@ -474,6 +555,7 @@ fun MainMapScreen(
             ) {
                 SmallFloatingActionButton(
                     onClick = {
+                        cameraFocusPoint = null
                         cameraTarget = MapCameraTarget.SELF
                         cameraTrigger++
                     },
@@ -483,6 +565,7 @@ fun MainMapScreen(
                 }
                 SmallFloatingActionButton(
                     onClick = {
+                        cameraFocusPoint = null
                         cameraTarget = MapCameraTarget.PARTNER
                         cameraTrigger++
                     },
@@ -492,6 +575,7 @@ fun MainMapScreen(
                 }
                 SmallFloatingActionButton(
                     onClick = {
+                        cameraFocusPoint = null
                         cameraTarget = MapCameraTarget.BOTH
                         cameraTrigger++
                     },
@@ -514,8 +598,8 @@ fun MainMapScreen(
         ) {
             DockedRomanticPanel(
                 state = state,
-                historyExpanded = historyExpanded,
-                onToggleHistoryExpanded = { historyExpanded = !historyExpanded },
+                historyExpanded = state.historyExpanded,
+                onToggleHistoryExpanded = onToggleHistoryExpanded,
                 showRoutesOnMap = showRoutesOnMap,
                 onToggleRoutesOnMap = { enabled -> showRoutesOnMap = enabled },
                 onPingPartner = onPingPartner,
@@ -529,6 +613,11 @@ fun MainMapScreen(
                 },
                 onWipeHistory = onWipeHistory,
                 onOpenPairing = onOpenPairing,
+                onOpenMoodDialog = { showMoodDialog = true },
+                onOpenPlacesDialog = {
+                    draftPlaceLatLng = null
+                    showPlacesDialog = true
+                },
             )
         }
     }
@@ -544,15 +633,15 @@ private fun TorStatusPill(
 ) {
     val (label, dotColor) = when {
         isPaused -> "Невидимка" to Color(0xFF6B7280)
-        peerConnected && presenceRttMs != null -> "В сети · ${presenceRttMs} мс" to EmeraldOnline
-        peerConnected -> "P2P Tor активен" to EmeraldOnline
-        status == TorStatus.CONNECTED_DIRECT -> "Tor · прямой" to SapphireSelf
-        status == TorStatus.CONNECTED_SNOWFLAKE -> "Tor · Snowflake" to SapphireSelf
-        status == TorStatus.CONNECTED_OBFS4 -> "Tor · obfs4" to SapphireSelf
-        status == TorStatus.BOOTSTRAPPING -> "Tor запуск…" to Color(0xFFD97706)
-        status == TorStatus.SLEEPING -> "Пауза Tor" to Color(0xFF6B7280)
-        status == TorStatus.ERROR -> "Переподкл…" to Color(0xFFDC2626)
-        else -> "Tor запуск…" to Color(0xFF6B7280)
+        peerConnected && presenceRttMs != null -> "Связь защищена ❤️ · ${presenceRttMs} мс" to EmeraldOnline
+        peerConnected -> "Связь защищена ❤️" to EmeraldOnline
+        status == TorStatus.CONNECTED_DIRECT ||
+            status == TorStatus.CONNECTED_SNOWFLAKE ||
+            status == TorStatus.CONNECTED_OBFS4 -> "В сети · ждём пару" to SapphireSelf
+        status == TorStatus.BOOTSTRAPPING -> "Соединяемся…" to Color(0xFFD97706)
+        status == TorStatus.SLEEPING -> "Пауза" to Color(0xFF6B7280)
+        status == TorStatus.ERROR -> "Переподключение…" to Color(0xFFDC2626)
+        else -> "Соединяемся…" to Color(0xFF6B7280)
     }
 
     Surface(
@@ -599,7 +688,10 @@ private fun DockedRomanticPanel(
     onChangeHistoryReplay: (Float?) -> Unit,
     onWipeHistory: () -> Unit,
     onOpenPairing: () -> Unit,
+    onOpenMoodDialog: () -> Unit,
+    onOpenPlacesDialog: () -> Unit,
 ) {
+    var emotionsExpanded by remember { mutableStateOf(false) }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -700,15 +792,38 @@ private fun DockedRomanticPanel(
 
             Column(modifier = Modifier.weight(1f)) {
                 val pName = partner?.displayName?.ifBlank { "Партнёр" } ?: "Ожидание партнёра…"
-                Text(
-                    text = if (isTogether) "Вы и $pName рядом ❤️" else pName,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                val daysTogether = remember(state.settings.appSettings.relationshipStartEpochDay) {
+                    RomanticStatsCalculator.calculateRelationshipDays(state.settings.appSettings.relationshipStartEpochDay)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = if (isTogether) "Вы и $pName рядом ❤️" else pName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (daysTogether != null) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                        ) {
+                            Text(
+                                text = "💞 $daysTogether дн.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
                 val distLabel = when {
-                    partner?.isPaused == true -> "Режим неведимки"
+                    partner?.isPaused == true -> "Режим невидимки"
                     distanceMeters == null -> "Нет координат"
                     isTogether -> "♥ Вместе (${DistanceFormatter.formatDistance(distanceMeters)})"
                     else -> "${DistanceFormatter.formatDistance(distanceMeters)} • ${
@@ -720,14 +835,36 @@ private fun DockedRomanticPanel(
                     ActivityState.MOVING.name -> " · В пути"
                     else -> ""
                 }
+                val placeSuffix = partner?.takeIf { !it.isPaused && !it.currentPlaceName.isNullOrBlank() }?.let {
+                    " · ${it.currentPlaceEmoji.orEmpty().ifBlank { "📍" }} ${it.currentPlaceName}"
+                }.orEmpty()
                 Text(
-                    text = "$distLabel$activityLabel",
+                    text = "$distLabel$activityLabel$placeSuffix",
                     style = MaterialTheme.typography.bodySmall,
                     color = if (isTogether) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     fontWeight = if (isTogether) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val activeMood = partner?.moodText?.takeIf {
+                    it.isNotBlank() && (partner.moodExpiresAtUtcMs == 0L || partner.moodExpiresAtUtcMs > nowTickMs)
+                }
+                if (activeMood != null) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                        modifier = Modifier.padding(top = 3.dp),
+                    ) {
+                        Text(
+                            text = "${partner.moodEmoji.orEmpty().ifBlank { "💭" }} $activeMood",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
             }
 
             partner?.batteryPct?.let { pct ->
@@ -784,6 +921,81 @@ private fun DockedRomanticPanel(
             }
         }
 
+        // Compact utility + romantic action row (Mood, Places, More pulses)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val hasSelfMood = state.settings.appSettings.selfMoodText.isNotBlank() &&
+                (state.settings.appSettings.selfMoodExpiresAtUtcMs == 0L ||
+                    state.settings.appSettings.selfMoodExpiresAtUtcMs > nowTickMs)
+            FilterChip(
+                selected = hasSelfMood,
+                onClick = onOpenMoodDialog,
+                label = {
+                    Text(
+                        if (hasSelfMood) "${state.settings.appSettings.selfMoodEmoji.ifBlank { "💭" }} Настроение"
+                        else "Настроение 💭",
+                        maxLines = 1,
+                        softWrap = false,
+                        fontSize = 11.sp,
+                    )
+                },
+            )
+            FilterChip(
+                selected = state.sharedPlaces.isNotEmpty(),
+                onClick = onOpenPlacesDialog,
+                label = {
+                    val count = state.sharedPlaces.size
+                    Text(
+                        if (count > 0) "Места ($count)" else "Места 📌",
+                        maxLines = 1,
+                        softWrap = false,
+                        fontSize = 11.sp,
+                    )
+                },
+            )
+            FilterChip(
+                selected = emotionsExpanded,
+                onClick = { emotionsExpanded = !emotionsExpanded },
+                label = { Text("Ещё ✨", maxLines = 1, softWrap = false, fontSize = 11.sp) },
+            )
+        }
+
+        AnimatedVisibility(
+            visible = emotionsExpanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { onSendPulse(PulseType.HUG); emotionsExpanded = false },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                ) {
+                    Text("Обнять 🫂", maxLines = 1, softWrap = false, fontSize = 11.sp)
+                }
+                OutlinedButton(
+                    onClick = { onSendPulse(PulseType.THINKING_OF_YOU); emotionsExpanded = false },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                ) {
+                    Text("Думаю ✨", maxLines = 1, softWrap = false, fontSize = 11.sp)
+                }
+                OutlinedButton(
+                    onClick = { onSendPulse(PulseType.GOOD_NIGHT); emotionsExpanded = false },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                ) {
+                    Text("Ночи 🌙", maxLines = 1, softWrap = false, fontSize = 11.sp)
+                }
+            }
+        }
+
         // Mutually Exclusive 3-Mode Toolbox ("Обычный | Лайв | Невидимка")
         val currentMode = state.settings.activeTrackingMode
         val modeOptions = listOf(
@@ -816,6 +1028,9 @@ private fun DockedRomanticPanel(
                 label = { Text("Маршруты", maxLines = 1, softWrap = false) },
                 leadingIcon = { Icon(Icons.Outlined.Timeline, contentDescription = null, modifier = Modifier.size(17.dp)) },
             )
+            TextButton(onClick = { onSendPulse(PulseType.WHERE_ARE_YOU) }) {
+                Text("Как ты? 📍", maxLines = 1, softWrap = false, fontSize = 13.sp)
+            }
             TextButton(onClick = onToggleHistoryExpanded) {
                 Text("История (${state.historyPoints.size})", maxLines = 1, softWrap = false)
                 Spacer(modifier = Modifier.width(4.dp))

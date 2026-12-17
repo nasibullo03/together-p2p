@@ -1,5 +1,6 @@
 package dev.together.p2p.ui.screens
 
+import android.app.DatePickerDialog
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -33,16 +34,19 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.together.p2p.BuildConfig
+import dev.together.p2p.location.RomanticStatsCalculator
 import dev.together.p2p.map.GoogleMapsOption
 import dev.together.p2p.map.MapProvider
 import dev.together.p2p.storage.AppSettings
@@ -52,6 +56,8 @@ import dev.together.p2p.ui.AppUiState
 import dev.together.p2p.ui.components.UpdateDownloadProgress
 import dev.together.p2p.updater.GitHubReleaseInfo
 import dev.together.p2p.updater.UpdateState
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -71,7 +77,52 @@ fun SettingsScreen(
     onWipeAllData: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     var showWipeConfirm by remember { mutableStateOf(false) }
+    var showHistoryWipeConfirm by remember { mutableStateOf(false) }
+    var customStyleDraft by remember(state.settings.customMapStyleUrl) {
+        mutableStateOf(state.settings.customMapStyleUrl)
+    }
+    var customBridgesDraft by remember(state.settings.appSettings.customBridgeLines) {
+        mutableStateOf(state.settings.appSettings.customBridgeLines)
+    }
+
+    LaunchedEffect(customStyleDraft) {
+        if (customStyleDraft != state.settings.customMapStyleUrl) {
+            kotlinx.coroutines.delay(700L)
+            onUpdateSettings { it.copy(customMapStyleUrl = customStyleDraft) }
+        }
+    }
+    LaunchedEffect(customBridgesDraft) {
+        if (customBridgesDraft != state.settings.appSettings.customBridgeLines) {
+            kotlinx.coroutines.delay(900L)
+            onUpdateSettings { it.copy(customBridgeLines = customBridgesDraft) }
+        }
+    }
+
+    if (showHistoryWipeConfirm) {
+        AlertDialog(
+            onDismissRequest = { showHistoryWipeConfirm = false },
+            title = { Text("Очистить историю маршрутов?") },
+            text = { Text("Все локально сохранённые маршруты будут удалены без возможности восстановления.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showHistoryWipeConfirm = false
+                        onWipeHistory()
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) {
+                    Text("Очистить")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showHistoryWipeConfirm = false }) {
+                    Text("Отмена")
+                }
+            },
+        )
+    }
 
     if (showWipeConfirm) {
         AlertDialog(
@@ -121,7 +172,12 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             SectionCard(title = "Выбор карты и загрузка тайлов") {
-                MapProvider.entries.forEach { provider ->
+                val visibleProviders = remember {
+                    MapProvider.entries.filter {
+                        it != MapProvider.GOOGLE_MAPS || GoogleMapsOption.isAvailableInBuild()
+                    }
+                }
+                visibleProviders.forEach { provider ->
                     val isSelected = state.settings.mapProvider == provider
                     Row(
                         modifier = Modifier
@@ -134,29 +190,19 @@ fun SettingsScreen(
                             selected = isSelected,
                             onClick = { onSelectMapProvider(provider) },
                         )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = provider.titleRu,
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                            if (provider == MapProvider.GOOGLE_MAPS && !GoogleMapsOption.isAvailableInBuild()) {
-                                Text(
-                                    text = "Приватная сборка без Google Play Services: отображается MapLibre",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
+                        Text(
+                            text = provider.titleRu,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                 }
 
                 if (state.settings.mapProvider == MapProvider.MAPLIBRE_CUSTOM) {
                     OutlinedTextField(
-                        value = state.settings.customMapStyleUrl,
-                        onValueChange = { url ->
-                            onUpdateSettings { it.copy(customMapStyleUrl = url) }
-                        },
-                        label = { Text("URL стиля MapLibre или file://.../style.json") },
+                        value = customStyleDraft,
+                        onValueChange = { url -> customStyleDraft = url },
+                        label = { Text("URL JSON-стиля MapLibre или file://.../style.json") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -175,7 +221,7 @@ fun SettingsScreen(
             SectionCard(title = "Сеть Tor и обход блокировок") {
                 StoredBridgeMode.entries.forEach { mode ->
                     val label = when (mode) {
-                        StoredBridgeMode.AUTO -> "Авто (сначала прямой, через 12 сек Snowflake / obfs4)"
+                        StoredBridgeMode.AUTO -> "Авто (сначала прямой, через 30 сек Snowflake / obfs4)"
                         StoredBridgeMode.DIRECT_ONLY -> "Только прямой Tor"
                         StoredBridgeMode.SNOWFLAKE -> "Мосты Snowflake (WebRTC)"
                         StoredBridgeMode.CUSTOM_OBFS4 -> "Свои мосты obfs4"
@@ -199,10 +245,8 @@ fun SettingsScreen(
                     state.settings.appSettings.bridgeMode == StoredBridgeMode.AUTO
                 ) {
                     OutlinedTextField(
-                        value = state.settings.appSettings.customBridgeLines,
-                        onValueChange = { lines ->
-                            onUpdateSettings { it.copy(customBridgeLines = lines) }
-                        },
+                        value = customBridgesDraft,
+                        onValueChange = { lines -> customBridgesDraft = lines },
                         label = { Text("Строки мостов obfs4 (по одной на строку)") },
                         minLines = 2,
                         maxLines = 5,
@@ -231,6 +275,14 @@ fun SettingsScreen(
             }
 
             SectionCard(title = "Геолокация и автозапуск") {
+                SwitchRow(
+                    title = "Уведомления о «Наших местах»",
+                    subtitle = "Локальное оповещение в шторку, когда партнёр приходит домой или в любимое место",
+                    checked = state.settings.appSettings.placeArrivalNotificationsEnabled,
+                    onCheckedChange = { enabled ->
+                        onUpdateSettings { it.copy(placeArrivalNotificationsEnabled = enabled) }
+                    },
+                )
                 SwitchRow(
                     title = "Показывать партнёру уровень батареи",
                     subtitle = "Передаётся в зашифрованном пакете геоданных",
@@ -289,7 +341,7 @@ fun SettingsScreen(
                     }
                 }
                 OutlinedButton(
-                    onClick = onWipeHistory,
+                    onClick = { showHistoryWipeConfirm = true },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text("Очистить историю маршрутов сейчас")
@@ -318,7 +370,56 @@ fun SettingsScreen(
                 }
             }
 
-            SectionCard(title = "Профиль, пара и защита входа") {
+            SectionCard(title = "Для двоих: профиль, дата и защита") {
+                val epochDay = state.settings.appSettings.relationshipStartEpochDay
+                val daysTogether = RomanticStatsCalculator.calculateRelationshipDays(epochDay)
+                val dateFmt = remember { DateTimeFormatter.ofPattern("dd.MM.yyyy") }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "Дата начала отношений", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = if (epochDay != null && daysTogether != null) {
+                                "${LocalDate.ofEpochDay(epochDay).format(dateFmt)} • Вместе $daysTogether дн. 💞"
+                            } else {
+                                "Не указана (появится бейдж на карте и виджете)"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(
+                            onClick = {
+                                val seed = epochDay?.let { LocalDate.ofEpochDay(it) } ?: LocalDate.now()
+                                DatePickerDialog(
+                                    context,
+                                    { _, year, month, day ->
+                                        val picked = LocalDate.of(year, month + 1, day).toEpochDay()
+                                        onUpdateSettings { it.copy(relationshipStartEpochDay = picked) }
+                                    },
+                                    seed.year,
+                                    seed.monthValue - 1,
+                                    seed.dayOfMonth,
+                                ).apply {
+                                    datePicker.maxDate = System.currentTimeMillis()
+                                }.show()
+                            },
+                        ) {
+                            Text(if (epochDay != null) "Изменить" else "Указать")
+                        }
+                        if (epochDay != null) {
+                            TextButton(
+                                onClick = { onUpdateSettings { it.copy(relationshipStartEpochDay = null) } },
+                            ) {
+                                Text("Сброс")
+                            }
+                        }
+                    }
+                }
                 OutlinedButton(
                     onClick = { onNavigate(AppDestination.PROFILE) },
                     modifier = Modifier.fillMaxWidth(),

@@ -111,7 +111,7 @@ class DisclosureAndPairingUiTest {
         coord.onPingPartnerClicked(isPeerConnected = false) { _ -> false }
 
         assertEquals(
-            "Запрос отправлен — обновится при следующем выходе на связь (≤ 10 мин)",
+            AppStrings.QUEUED_PING_BANNER,
             coord.state.value.pingStatusBanner,
         )
         assertEquals(1, OutboxRepository(db.outboxDao()).pendingMessages(System.currentTimeMillis()).size)

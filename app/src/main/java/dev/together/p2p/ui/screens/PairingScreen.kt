@@ -2,9 +2,12 @@ package dev.together.p2p.ui.screens
 
 import android.Manifest
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
+import android.os.PersistableBundle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -23,7 +26,9 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -34,6 +39,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -69,13 +75,42 @@ fun PairingScreen(
     var partnerUriInput by remember { mutableStateOf("") }
     var showScanner by remember { mutableStateOf(false) }
     var copiedFeedback by remember { mutableStateOf(false) }
+    var cameraDeniedHint by remember { mutableStateOf(false) }
+    var confirmResetPair by remember { mutableStateOf(false) }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
+            cameraDeniedHint = false
             showScanner = true
+        } else {
+            cameraDeniedHint = true
         }
+    }
+
+    if (confirmResetPair) {
+        AlertDialog(
+            onDismissRequest = { confirmResetPair = false },
+            title = { Text("Разорвать текущую пару?") },
+            text = { Text("Текущие ключи связи и история координат этого партнёра будут удалены, чтобы создать новую пару.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmResetPair = false
+                        onResetPairing()
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) {
+                    Text("Разорвать")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmResetPair = false }) {
+                    Text("Отмена")
+                }
+            },
+        )
     }
 
     if (showScanner) {
@@ -117,14 +152,20 @@ fun PairingScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            if (state.pairingStep == PairingStep.SAS_VERIFY) {
-                SasVerificationSection(
+            when (state.pairingStep) {
+                PairingStep.PAIRED -> PairedSummarySection(
+                    partnerName = state.partnerState?.displayName ?: "Партнёр",
+                    emojis = state.sasEmojis,
+                    digits = state.sasDigits.orEmpty(),
+                    onRequestReset = { confirmResetPair = true },
+                )
+                PairingStep.SAS_VERIFY -> SasVerificationSection(
                     emojis = state.sasEmojis,
                     digits = state.sasDigits.orEmpty(),
                     onConfirmSasMatch = onConfirmSasMatch,
                     onResetPairing = onResetPairing,
                 )
-            } else {
+                PairingStep.MUTUAL_EXCHANGE -> {
                 Text(
                     text = "Для защиты Tor v3 от любого постороннего трафика необходимо обменяться ключами в обе стороны (А ↔ Б).",
                     style = MaterialTheme.typography.bodyMedium,
@@ -159,7 +200,14 @@ fun PairingScreen(
                             OutlinedButton(
                                 onClick = {
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("Together Pair Code", state.selfPairUri))
+                                    val clip = ClipData.newPlainText("Together Pair Code", state.selfPairUri).apply {
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            description.extras = PersistableBundle().apply {
+                                                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                            }
+                                        }
+                                    }
+                                    cm?.setPrimaryClip(clip)
                                     copiedFeedback = true
                                     onMarkSelfCodeShared()
                                 },
@@ -212,6 +260,7 @@ fun PairingScreen(
                                     Manifest.permission.CAMERA,
                                 ) == PackageManager.PERMISSION_GRANTED
                                 if (granted) {
+                                    cameraDeniedHint = false
                                     showScanner = true
                                 } else {
                                     cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
@@ -221,6 +270,14 @@ fun PairingScreen(
                         ) {
                             Icon(Icons.Outlined.QrCodeScanner, contentDescription = null)
                             Text(" Сканировать QR партнёра")
+                        }
+
+                        if (cameraDeniedHint) {
+                            Text(
+                                text = "Нет доступа к камере. Разрешите камеру в настройках Android или вставьте ссылку tg2p://pair ниже.",
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
                         }
 
                         OutlinedTextField(
@@ -274,6 +331,70 @@ fun PairingScreen(
                 ) {
                     Text("Сверить контрольный код (SAS)")
                 }
+            }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PairedSummarySection(
+    partnerName: String,
+    emojis: List<String>,
+    digits: String,
+    onRequestReset: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.CheckCircle,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(36.dp),
+            )
+            Text(
+                text = "Пара активна: вы и $partnerName",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+            )
+            if (emojis.isNotEmpty() || digits.isNotBlank()) {
+                Text(
+                    text = "Контрольный код вашей пары (SAS):",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (emojis.isNotEmpty()) {
+                    Text(
+                        text = emojis.joinToString("  "),
+                        style = MaterialTheme.typography.headlineMedium,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                if (digits.isNotBlank()) {
+                    Text(
+                        text = digits,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+            OutlinedButton(
+                onClick = onRequestReset,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Разорвать пару и создать заново")
             }
         }
     }

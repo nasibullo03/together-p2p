@@ -1,10 +1,13 @@
 package dev.together.p2p.permissions
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
@@ -32,7 +35,7 @@ object BootRestoreCoordinator {
     ): BootRestoreOutcome {
         if (!autostartEnabled) return BootRestoreOutcome.SKIPPED_DISABLED
         if (!isPaired || isPaused) return BootRestoreOutcome.SKIPPED_UNPAIRED_OR_PAUSED
-        if (!permissions.fineLocation || !permissions.backgroundLocation) {
+        if (!permissions.fineLocation && !permissions.coarseLocation || !permissions.backgroundLocation) {
             postResumeNotification()
             return BootRestoreOutcome.POSTED_RESUME_NOTIFICATION
         }
@@ -54,7 +57,8 @@ class BootRestoreWorker(
     override suspend fun doWork(): Result {
         val prefs = TogetherApp.from(applicationContext).container.prefsStore
         val settings = prefs.loadSettings()
-        val isPaired = prefs.loadPairConfig() != null
+        val pair = prefs.loadPairConfig()
+        val isPaired = pair != null && pair.sasVerified
         val permissions = PermissionStateChecker.check(applicationContext)
 
         BootRestoreCoordinator.restoreOnBoot(
@@ -74,6 +78,11 @@ class BootRestoreWorker(
     }
 
     private fun postResumeNotification(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
             NotificationChannel(

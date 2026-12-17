@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -28,6 +29,12 @@ interface OutboxDao {
 
     @Query("DELETE FROM outbox_queue WHERE kind = :kind")
     suspend fun deleteByKind(kind: String)
+
+    @Transaction
+    suspend fun replaceByKind(kind: String, items: List<OutboxEntity>) {
+        deleteByKind(kind)
+        items.forEach { insert(it) }
+    }
 
     @Query("SELECT * FROM outbox_queue WHERE expiresAtMs > :nowUtcMs ORDER BY createdAtMs ASC")
     suspend fun listActive(nowUtcMs: Long): List<OutboxEntity>
@@ -94,5 +101,26 @@ interface HistorySyncDao {
     suspend fun upsert(state: HistorySyncStateEntity)
 
     @Query("DELETE FROM history_sync_state")
+    suspend fun clear()
+}
+
+@Dao
+interface SharedPlaceDao {
+    @Query("SELECT * FROM shared_places WHERE isDeleted = 0 ORDER BY updatedAtUtcMs ASC")
+    fun observeActive(): Flow<List<SharedPlaceEntity>>
+
+    @Query("SELECT * FROM shared_places WHERE isDeleted = 0 ORDER BY updatedAtUtcMs ASC")
+    suspend fun listActiveOnce(): List<SharedPlaceEntity>
+
+    @Query("SELECT * FROM shared_places ORDER BY updatedAtUtcMs ASC")
+    suspend fun listAllOnce(): List<SharedPlaceEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(places: List<SharedPlaceEntity>)
+
+    @Query("UPDATE shared_places SET isDeleted = 1, updatedAtUtcMs = :deletedAtUtcMs WHERE placeId = :placeId")
+    suspend fun softDelete(placeId: String, deletedAtUtcMs: Long)
+
+    @Query("DELETE FROM shared_places")
     suspend fun clear()
 }

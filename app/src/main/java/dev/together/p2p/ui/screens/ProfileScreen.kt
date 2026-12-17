@@ -33,6 +33,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -59,10 +60,11 @@ import java.security.MessageDigest
 @Composable
 fun ProfileScreen(
     profile: SelfProfile,
-    selfPairUri: String,
+    stableIdentityBadge: String,
     canNavigateBack: Boolean,
     onBack: () -> Unit,
     onPickAvatar: (Uri) -> Unit,
+    onRemoveAvatar: () -> Unit = {},
     onSaveAndContinue: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -91,14 +93,7 @@ fun ProfileScreen(
         }
     }
 
-    val identityBadge = remember(selfPairUri) {
-        if (selfPairUri.isBlank()) {
-            "—"
-        } else {
-            val digest = MessageDigest.getInstance("SHA-256").digest(selfPairUri.toByteArray())
-            digest.take(8).joinToString("") { "%02X".format(it) }.chunked(4).joinToString("-")
-        }
-    }
+    val identityBadge = stableIdentityBadge.ifBlank { "—" }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -157,6 +152,12 @@ fun ProfileScreen(
                 },
             ) {
                 Text("Выбрать фото (EXIF удаляется)")
+            }
+
+            if (profile.avatarPath != null) {
+                TextButton(onClick = onRemoveAvatar) {
+                    Text("Удалить фото")
+                }
             }
 
             OutlinedTextField(

@@ -83,7 +83,7 @@ class LocationArbitrator {
         if (dtSec < -5.0) return null
         if (nowUtcMs - candidate.timeUtcMs > 300_000L && nowUtcMs - prev.timeUtcMs < 60_000L) return null
 
-        // Do not allow coarse network jumps to contaminate a fresh GPS fix
+        // Do not allow coarse network jumps to contaminate a recent fix
         val isCoarse = !candidate.provider.equals("gps", ignoreCase = true)
         if (prev.provider.equals("gps", ignoreCase = true) && dtSec < 45.0) {
             if (isCoarse && candidate.accuracyMeters > max(65f, prev.accuracyMeters * 3.5f)) {
@@ -96,15 +96,15 @@ class LocationArbitrator {
 
         val distMeters = GeoMath.distanceMeters(prev.lat, prev.lng, candidate.lat, candidate.lng)
         val effectiveDt = max(0.5, dtSec)
-        val slackMeters = candidate.accuracyMeters + prev.accuracyMeters
-        val impliedSpeed = max(0.0, distMeters - slackMeters) / effectiveDt
+        val maxReasonableSlack = minOf(120f, candidate.accuracyMeters + prev.accuracyMeters)
+        val impliedSpeed = max(0.0, distMeters - maxReasonableSlack) / effectiveDt
 
         if (distMeters > 200.0 && impliedSpeed > MAX_PLAUSIBLE_SPEED_MPS) {
             val pending = pendingOutlier
-            if (pending != null) {
-                val pendingDt = max(0.5, elapsedSecondsBetween(pending, candidate))
+            val rawPendingDt = pending?.let { elapsedSecondsBetween(it, candidate) } ?: -1.0
+            if (pending != null && rawPendingDt in 0.25..120.0) {
                 val distFromPending = GeoMath.distanceMeters(pending.lat, pending.lng, candidate.lat, candidate.lng)
-                val maxMoveFromPending = pendingDt * MAX_PLAUSIBLE_SPEED_MPS + candidate.accuracyMeters + pending.accuracyMeters + 60.0
+                val maxMoveFromPending = rawPendingDt * MAX_PLAUSIBLE_SPEED_MPS + minOf(120f, candidate.accuracyMeters + pending.accuracyMeters) + 60.0
                 if (distFromPending <= maxMoveFromPending) {
                     lastAccepted = candidate
                     pendingOutlier = null

@@ -1,5 +1,8 @@
 package dev.together.p2p.updater
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -399,5 +402,49 @@ class GitHubUpdaterTest {
             )
         )
         assertEquals("Загрузка v1.4.0: соединение… (58.0 МБ)", statusStarting)
+    }
+
+    @Test(timeout = 10_000L)
+    fun cancellingDownloadDuringChecksumFetchResetsStateToIdle() = runBlocking {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val startedLatch = java.util.concurrent.CountDownLatch(1)
+        val releaseLatch = java.util.concurrent.CountDownLatch(1)
+        server.createContext("/slow/SHA256SUMS.txt") { ex ->
+            startedLatch.countDown()
+            runCatching { releaseLatch.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+            ex.close()
+        }
+        server.start()
+        val baseUrl = "http://127.0.0.1:${server.address.port}"
+        try {
+            val updater = GitHubSelfUpdater(
+                context = androidx.test.core.app.ApplicationProvider.getApplicationContext(),
+                endpoints = GitHubEndpoints(repo = "nasibullo03/together-p2p"),
+                currentVersion = "1.3.0",
+                enabled = true,
+            )
+            val release = GitHubReleaseInfo(
+                tagName = "v1.4.0",
+                title = "v1.4.0",
+                notes = "",
+                htmlUrl = "$baseUrl/tag",
+                apkAssetName = "together-p2p-github-release.apk",
+                apkDownloadUrl = "$baseUrl/slow/app.apk",
+                apkSizeBytes = 1_000_000L,
+                checksumAssetUrl = "$baseUrl/slow/SHA256SUMS.txt",
+            )
+            val job = launch(Dispatchers.IO) {
+                updater.downloadAndVerify(release)
+            }
+            assertTrue(startedLatch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(updater.state.value is UpdateState.Downloading)
+            job.cancel()
+            releaseLatch.countDown()
+            job.join()
+            assertTrue("Expected UpdateState.Idle after cancellation, got ${updater.state.value}", updater.state.value is UpdateState.Idle)
+        } finally {
+            releaseLatch.countDown()
+            server.stop(0)
+        }
     }
 }

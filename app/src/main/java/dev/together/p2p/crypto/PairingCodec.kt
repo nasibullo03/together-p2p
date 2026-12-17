@@ -56,8 +56,10 @@ object PairingCodec {
         val clientAuth = ByteArray(32).also { buf.get(it) }
         val nonce = ByteArray(16).also { buf.get(it) }
         val onionBytes = ByteArray(ONION_LEN).also { buf.get(it) }
-        val onion = String(onionBytes, Charsets.US_ASCII)
+        val onion = String(onionBytes, Charsets.US_ASCII).lowercase()
         require(CryptoEngine.isValidTorV3Address(onion)) { "Invalid Tor v3 address" }
+        val derivedOnion = CryptoEngine.ed25519PublicToTorV3Address(idEd)
+        require(derivedOnion.equals(onion, ignoreCase = true)) { "Ed25519 key does not match onion address" }
 
         PairBundle(
             version = version,

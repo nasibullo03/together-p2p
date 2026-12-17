@@ -23,6 +23,7 @@ import dev.together.p2p.storage.PartnerDao
 import dev.together.p2p.storage.PartnerStateEntity
 import dev.together.p2p.storage.SecurePrefsStore
 import dev.together.p2p.storage.SelfProfile
+import dev.together.p2p.storage.SharedPlaceEntity
 import dev.together.p2p.storage.StoredMapProvider
 import dev.together.p2p.tor.TorStatus
 import dev.together.p2p.updater.UpdateState
@@ -67,6 +68,7 @@ data class AppUiState(
     val destination: AppDestination = AppDestination.WELCOME,
     val pairingStep: PairingStep = PairingStep.MUTUAL_EXCHANGE,
     val selfPairUri: String = "",
+    val stableIdentityBadge: String = "—",
     val importedPartnerBundle: PairBundle? = null,
     val selfCodeShared: Boolean = false,
     val sasDigits: String? = null,
@@ -102,6 +104,9 @@ data class AppUiState(
     val historyWindowHours: Int = 24,
     val historyReplayProgress: Float? = null,
     val historyExpanded: Boolean = false,
+    val tileReloadTrigger: Int = 0,
+    val sharedPlaces: List<SharedPlaceEntity> = emptyList(),
+    val partnerSupportsV3: Boolean = false,
 ) {
     val canFinalizeMutualExchange: Boolean
         get() = importedPartnerBundle != null && selfCodeShared
@@ -127,9 +132,9 @@ class AppStateCoordinator(
         val profile = prefsStore.loadProfile()
         val pair = prefsStore.loadPairConfig()
         val startDest = when {
+            pair != null && pair.sasVerified -> AppDestination.MAIN_MAP
             !settings.disclosureAccepted -> AppDestination.WELCOME
-            pair == null || !pair.sasVerified -> AppDestination.PAIRING
-            else -> AppDestination.MAIN_MAP
+            else -> AppDestination.PAIRING
         }
         val pairingStep = when {
             pair == null -> PairingStep.MUTUAL_EXCHANGE
@@ -165,7 +170,9 @@ class AppStateCoordinator(
             onionAddress = onion,
             pairingNonce = selfNonce,
         )
-        _state.update { it.copy(selfPairUri = PairingCodec.encode(bundle)) }
+        val badgeDigest = java.security.MessageDigest.getInstance("SHA-256").digest(pair.first.ed25519Public)
+        val badge = badgeDigest.take(8).joinToString("") { "%02X".format(it) }.chunked(4).joinToString("-")
+        _state.update { it.copy(selfPairUri = PairingCodec.encode(bundle), stableIdentityBadge = badge) }
         return pair
     }
 
@@ -187,12 +194,12 @@ class AppStateCoordinator(
         _state.update { it.copy(permissions = status) }
     }
 
-    fun saveProfile(name: String, avatarSha256: String?, avatarPath: String?) {
+    fun saveProfile(name: String, avatarSha256: String?, avatarPath: String?, clearAvatar: Boolean = false) {
         val cleanName = name.trim().take(32)
         val profile = SelfProfile(
             displayName = cleanName.ifBlank { "Я" },
-            avatarSha256 = avatarSha256 ?: _state.value.profile.avatarSha256,
-            avatarPath = avatarPath ?: _state.value.profile.avatarPath,
+            avatarSha256 = if (clearAvatar) null else (avatarSha256 ?: _state.value.profile.avatarSha256),
+            avatarPath = if (clearAvatar) null else (avatarPath ?: _state.value.profile.avatarPath),
         )
         prefsStore.saveProfile(profile)
         _state.update { it.copy(profile = profile) }
@@ -222,13 +229,18 @@ class AppStateCoordinator(
         if (!_state.value.selfCodeShared) return
         val (selfId, _) = ensureIdentityKeys()
         val selfNonce = prefsStore.getOrCreatePendingSelfNonce()
-        val rootSecret = CryptoEngine.derivePairRootSecret(
-            selfX25519Priv = selfId.x25519Private,
-            selfX25519Pub = selfId.x25519Public,
-            partnerX25519Pub = bundle.identityX25519Pub,
-            selfNonce = selfNonce,
-            partnerNonce = bundle.pairingNonce,
-        )
+        val rootSecret = runCatching {
+            CryptoEngine.derivePairRootSecret(
+                selfX25519Priv = selfId.x25519Private,
+                selfX25519Pub = selfId.x25519Public,
+                partnerX25519Pub = bundle.identityX25519Pub,
+                selfNonce = selfNonce,
+                partnerNonce = bundle.pairingNonce,
+            )
+        }.getOrElse {
+            _state.update { it.copy(pairingError = "Недействительный или повреждённый ключ партнёра") }
+            return
+        }
         val roleTag = if (CryptoEngine.compareBytes(selfId.x25519Public, bundle.identityX25519Pub) < 0) {
             "roleA"
         } else {
@@ -355,11 +367,11 @@ class AppStateCoordinator(
     }
 
     fun setHistoryFilter(filter: HistoryOwnerFilter) {
-        _state.update { it.copy(historyFilter = filter) }
+        _state.update { it.copy(historyFilter = filter, historyReplayProgress = null) }
     }
 
     fun setHistoryWindowHours(hours: Int) {
-        _state.update { it.copy(historyWindowHours = hours) }
+        _state.update { it.copy(historyWindowHours = hours, historyReplayProgress = null) }
     }
 
     fun setHistoryReplayProgress(progress: Float?) {
@@ -368,6 +380,44 @@ class AppStateCoordinator(
 
     fun setHistoryExpanded(expanded: Boolean) {
         _state.update { it.copy(historyExpanded = expanded) }
+    }
+
+    fun setSharedPlaces(places: List<SharedPlaceEntity>) {
+        _state.update { it.copy(sharedPlaces = places) }
+    }
+
+    fun updatePartnerSupportsV3(supported: Boolean) {
+        _state.update { it.copy(partnerSupportsV3 = supported) }
+    }
+
+    fun setRelationshipStartDate(epochDay: Long?) {
+        updateAppSettings { cur -> cur.copy(relationshipStartEpochDay = epochDay) }
+    }
+
+    fun updateSelfMoodNote(emoji: String, text: String, ttlHours: Int = 8) {
+        val now = System.currentTimeMillis()
+        val cleanText = text.trim().take(64)
+        val cleanEmoji = emoji.trim().take(8).ifBlank { if (cleanText.isNotBlank()) "💭" else "" }
+        val expiresAt = if (cleanText.isBlank()) 0L else now + ttlHours.coerceIn(1, 24) * 3_600_000L
+        updateAppSettings { cur ->
+            cur.copy(
+                selfMoodEmoji = cleanEmoji,
+                selfMoodText = cleanText,
+                selfMoodUpdatedAtUtcMs = now,
+                selfMoodExpiresAtUtcMs = expiresAt,
+            )
+        }
+    }
+
+    fun clearSelfMoodNote() {
+        updateAppSettings { cur ->
+            cur.copy(
+                selfMoodEmoji = "",
+                selfMoodText = "",
+                selfMoodUpdatedAtUtcMs = System.currentTimeMillis(),
+                selfMoodExpiresAtUtcMs = 0L,
+            )
+        }
     }
 
     suspend fun onPulseClicked(
@@ -379,12 +429,15 @@ class AppStateCoordinator(
             seqId = prefsStore.nextSeqId(),
             pulseType = pulseType,
             timestampUtcMs = System.currentTimeMillis(),
-            protocolCaps = PeerMessage.CAP_V2_FEATURES,
+            protocolCaps = PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC,
         )
         if (isPeerConnected && sendDirect(pkt)) {
             val msg = when (pulseType) {
                 PulseType.MISS_YOU -> "Отправлено партнёру: «Скучаю ❤️»"
                 PulseType.WAVE -> "Отправлено партнёру: «Привет 👋»"
+                PulseType.HUG -> "Отправлено партнёру: «Обнимаю 🫂»"
+                PulseType.THINKING_OF_YOU -> "Отправлено партнёру: «Думаю о тебе ✨»"
+                PulseType.GOOD_NIGHT -> "Отправлено партнёру: «Спокойной ночи 🌙»"
                 else -> "Запрос геопозиции отправлен в реальном времени"
             }
             _state.update { it.copy(pingStatusBanner = msg) }
@@ -396,6 +449,18 @@ class AppStateCoordinator(
 
     fun clearPingBanner() {
         _state.update { it.copy(pingStatusBanner = null) }
+    }
+
+    fun showStatusBanner(message: String) {
+        _state.update { it.copy(pingStatusBanner = message) }
+    }
+
+    fun incrementTileReloadTrigger() {
+        _state.update { it.copy(tileReloadTrigger = it.tileReloadTrigger + 1) }
+    }
+
+    fun syncExternalSettings(appSettings: AppSettings) {
+        _state.update { it.copy(settings = appSettings.toUiModel()) }
     }
 
     fun onRequestMapProvider(provider: MapProvider) {

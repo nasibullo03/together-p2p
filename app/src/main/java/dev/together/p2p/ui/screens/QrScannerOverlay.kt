@@ -1,6 +1,7 @@
 package dev.together.p2p.ui.screens
 
 import android.util.Size
+import androidx.activity.compose.BackHandler
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
@@ -45,6 +46,9 @@ fun QrScannerOverlay(
     val lifecycleOwner = LocalLifecycleOwner.current
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+
+    BackHandler(onBack = onClose)
 
     DisposableEffect(Unit) {
         onDispose {
@@ -65,7 +69,11 @@ fun QrScannerOverlay(
                 val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                 cameraProviderFuture.addListener(
                     {
-                        val cameraProvider = cameraProviderFuture.get()
+                        if (cameraExecutor.isShutdown) return@addListener
+                        val cameraProvider = runCatching { cameraProviderFuture.get() }.getOrElse { err ->
+                            cameraError = "Не удалось запустить камеру: ${err.localizedMessage ?: "ошибка"}"
+                            return@addListener
+                        }
                         boundProvider = cameraProvider
                         val preview = Preview.Builder().build().also {
                             it.surfaceProvider = previewView.surfaceProvider
@@ -83,14 +91,16 @@ fun QrScannerOverlay(
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                             .build()
                             .also { imageAnalysis ->
-                                imageAnalysis.setAnalyzer(
-                                    cameraExecutor,
-                                    QrCodeImageAnalyzer { value ->
-                                        ContextCompat.getMainExecutor(ctx).execute {
-                                            onQrScanned(value)
-                                        }
-                                    },
-                                )
+                                if (!cameraExecutor.isShutdown) {
+                                    imageAnalysis.setAnalyzer(
+                                        cameraExecutor,
+                                        QrCodeImageAnalyzer { value ->
+                                            ContextCompat.getMainExecutor(ctx).execute {
+                                                onQrScanned(value)
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         runCatching {
                             cameraProvider.unbindAll()
@@ -100,6 +110,8 @@ fun QrScannerOverlay(
                                 preview,
                                 analysis,
                             )
+                        }.onFailure { err ->
+                            cameraError = "Камера недоступна: ${err.localizedMessage ?: "проверьте разрешения"}"
                         }
                     },
                     ContextCompat.getMainExecutor(ctx),
@@ -107,6 +119,17 @@ fun QrScannerOverlay(
                 previewView
             },
         )
+
+        cameraError?.let { errText ->
+            Text(
+                text = errText,
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(24.dp),
+            )
+        }
 
         Surface(
             modifier = Modifier

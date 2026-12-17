@@ -14,8 +14,9 @@ import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
         OutboxEntity::class,
         MovementPointEntity::class,
         HistorySyncStateEntity::class,
+        SharedPlaceEntity::class,
     ],
-    version = 2,
+    version = 4,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -23,6 +24,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun outboxDao(): OutboxDao
     abstract fun movementHistoryDao(): MovementHistoryDao
     abstract fun historySyncDao(): HistorySyncDao
+    abstract fun sharedPlaceDao(): SharedPlaceDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -77,6 +79,42 @@ abstract class AppDatabase : RoomDatabase() {
                 )
             }
         }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `partner_state` ADD COLUMN `lastLocationUtcMs` INTEGER NOT NULL DEFAULT 0",
+                )
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `partner_state` ADD COLUMN `moodEmoji` TEXT")
+                db.execSQL("ALTER TABLE `partner_state` ADD COLUMN `moodText` TEXT")
+                db.execSQL("ALTER TABLE `partner_state` ADD COLUMN `moodUpdatedAtUtcMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `partner_state` ADD COLUMN `moodExpiresAtUtcMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `partner_state` ADD COLUMN `currentPlaceId` TEXT")
+                db.execSQL("ALTER TABLE `partner_state` ADD COLUMN `currentPlaceName` TEXT")
+                db.execSQL("ALTER TABLE `partner_state` ADD COLUMN `currentPlaceEmoji` TEXT")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `shared_places` (
+                        `placeId` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `emoji` TEXT NOT NULL,
+                        `lat` REAL NOT NULL,
+                        `lng` REAL NOT NULL,
+                        `radiusMeters` REAL NOT NULL,
+                        `updatedAtUtcMs` INTEGER NOT NULL,
+                        `isDeleted` INTEGER NOT NULL,
+                        PRIMARY KEY(`placeId`)
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
         const val DB_NAME = "together_encrypted.db"
 
         fun createEncrypted(context: Context, passphraseBytes: ByteArray): AppDatabase {
@@ -88,7 +126,7 @@ abstract class AppDatabase : RoomDatabase() {
                 DB_NAME,
             )
                 .openHelperFactory(factory)
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
         }
 

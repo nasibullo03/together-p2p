@@ -6,6 +6,7 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
@@ -37,7 +38,14 @@ class QrCodeImageAnalyzer(
     private val onQrDetected: (String) -> Unit,
 ) : ImageAnalysis.Analyzer {
 
-    private val reader = MultiFormatReader()
+    private val reader = MultiFormatReader().apply {
+        setHints(
+            mapOf(
+                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                DecodeHintType.TRY_HARDER to true,
+            )
+        )
+    }
     private var lastDetected = false
 
     override fun analyze(image: ImageProxy) {

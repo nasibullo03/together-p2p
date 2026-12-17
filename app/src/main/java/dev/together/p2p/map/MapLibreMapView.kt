@@ -9,6 +9,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
@@ -19,6 +20,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.together.p2p.location.GeoMath
+import kotlinx.coroutines.delay
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Response
 import org.maplibre.android.MapLibre
@@ -40,8 +43,10 @@ import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
@@ -51,6 +56,7 @@ private const val SRC_REPLAY = "history-replay-src"
 private const val SRC_CONNECT_ARC = "connect-arc-src"
 private const val SRC_DISTANCE_PILL = "distance-pill-src"
 private const val SRC_TOGETHER_HALO = "together-halo-src"
+private const val SRC_SHARED_PLACES = "shared-places-src"
 private const val SRC_AVATARS = "avatar-pins-src"
 
 private const val LAYER_HISTORY_SELF = "history-self-layer"
@@ -59,6 +65,7 @@ private const val LAYER_REPLAY = "history-replay-layer"
 private const val LAYER_CONNECT_ARC = "connect-arc-layer"
 private const val LAYER_DISTANCE_PILL = "distance-pill-layer"
 private const val LAYER_TOGETHER_HALO = "together-halo-layer"
+private const val LAYER_SHARED_PLACES = "shared-places-layer"
 private const val LAYER_AVATARS = "avatar-pins-layer"
 
 @Composable
@@ -74,12 +81,18 @@ fun MapLibreMapView(
     onTileBlockedOverTor: (TileFallbackAction.ShowTorBlockedBanner) -> Unit,
     modifier: Modifier = Modifier,
     historyOverlay: HistoryRouteOverlay = HistoryRouteOverlay(),
+    sharedPlaces: List<MapPlacePin> = emptyList(),
+    tileReloadTrigger: Int = 0,
+    cameraFocusPoint: LatLngPair? = null,
+    onMapLongClick: (Double, Double) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val density = LocalDensity.current.density
+    val latestLongClick by rememberUpdatedState(onMapLongClick)
 
     val bitmapRenderer = remember(density) { MapMarkerBitmapRenderer(density) }
+    val activeStyleImages = remember { mutableMapOf<String, String>() }
 
     val mapView = remember {
         MapLibre.getInstance(context.applicationContext)
@@ -87,7 +100,9 @@ fun MapLibreMapView(
     }
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
     var styleReady by remember { mutableStateOf(false) }
-    var initialCameraFramed by remember { mutableStateOf(false) }
+    var styleRetryNonce by remember { mutableStateOf(0) }
+    var framedSingle by remember { mutableStateOf(false) }
+    var framedBoth by remember { mutableStateOf(false) }
 
     // Smoothed 60fps interpolated positions for both people
     var animSelfLatLng by remember { mutableStateOf<LatLngPair?>(null) }
@@ -145,35 +160,52 @@ fun MapLibreMapView(
         }
     }
 
-    // Lifecycle synchronization for native MapView
+    // Lifecycle synchronization + guaranteed native teardown when leaving navigation destination
     DisposableEffect(lifecycleOwner, mapView) {
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            runCatching { mapView.onStart() }
+        }
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            runCatching { mapView.onResume() }
+        }
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> mapView.onStart()
-                Lifecycle.Event.ON_RESUME -> mapView.onResume()
-                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
-                Lifecycle.Event.ON_STOP -> mapView.onStop()
+                Lifecycle.Event.ON_START -> runCatching { mapView.onStart() }
+                Lifecycle.Event.ON_RESUME -> runCatching { mapView.onResume() }
+                Lifecycle.Event.ON_PAUSE -> runCatching { mapView.onPause() }
+                Lifecycle.Event.ON_STOP -> runCatching { mapView.onStop() }
                 Lifecycle.Event.ON_DESTROY -> {
                     bitmapRenderer.clear()
-                    mapView.onDestroy()
+                    runCatching { mapView.onDestroy() }
                 }
                 else -> Unit
             }
         }
+        val failListener = MapView.OnDidFailLoadingMapListener {
+            styleReady = false
+        }
+        mapView.addOnDidFailLoadingMapListener(failListener)
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            mapView.removeOnDidFailLoadingMapListener(failListener)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            activeStyleImages.clear()
+            bitmapRenderer.clear()
+            runCatching { mapView.onPause() }
+            runCatching { mapView.onStop() }
+            runCatching { mapView.onDestroy() }
+        }
     }
 
-    // Reload HTTP proxy & style cleanly whenever map provider, custom URL, or Tor SOCKS port changes
+    // Configure OkHttpClient strictly BEFORE MapLibre sets/reloads style so no DNS/proxy race occurs
     val resolvedStyle = remember(provider, customStyleUrl) {
         MapTilePolicy.resolveStyleSource(provider, customStyleUrl)
     }
-    LaunchedEffect(tilesOverTor, torSocksPort) {
+    LaunchedEffect(mapLibreMap, resolvedStyle, tilesOverTor, torSocksPort, tileReloadTrigger, styleRetryNonce) {
         HttpRequestUtil.setOkHttpClient(buildMapTilesHttpClient(tilesOverTor, torSocksPort, onTileBlockedOverTor))
-    }
-    LaunchedEffect(mapLibreMap, resolvedStyle, tilesOverTor, torSocksPort) {
         val map = mapLibreMap ?: return@LaunchedEffect
         styleReady = false
+        activeStyleImages.clear()
         val builder = when (resolvedStyle) {
             is ResolvedMapStyle.Uri -> Style.Builder().fromUri(resolvedStyle.styleUri)
             is ResolvedMapStyle.Json -> Style.Builder().fromJson(resolvedStyle.styleJson)
@@ -181,21 +213,69 @@ fun MapLibreMapView(
         map.setStyle(builder) { style ->
             ensureCoupleLayers(style)
             styleReady = true
-            renderScene(
+            renderHistoryOverlay(style, historyOverlay)
+            renderSharedPlacesOverlay(style, bitmapRenderer, activeStyleImages, sharedPlaces)
+            renderMarkersScene(
                 map = map,
                 style = style,
                 renderer = bitmapRenderer,
+                activeImages = activeStyleImages,
                 density = density,
                 selfMarker = selfMarker,
                 partnerMarker = partnerMarker,
                 selfPos = animSelfLatLng,
                 partnerPos = animPartnerLatLng,
-                historyOverlay = historyOverlay,
             )
         }
     }
 
-    // Redraw layers cleanly on 60fps interpolated positions or history updates
+    LaunchedEffect(mapLibreMap, styleReady, sharedPlaces) {
+        val map = mapLibreMap ?: return@LaunchedEffect
+        if (!styleReady) return@LaunchedEffect
+        val style = map.style ?: return@LaunchedEffect
+        renderSharedPlacesOverlay(style, bitmapRenderer, activeStyleImages, sharedPlaces)
+    }
+
+    val isTogetherNow = remember(selfMarker, partnerMarker) {
+        MapProximityPolicy.isTogether(selfMarker, partnerMarker)
+    }
+    LaunchedEffect(mapLibreMap, styleReady, isTogetherNow) {
+        val map = mapLibreMap ?: return@LaunchedEffect
+        if (!styleReady || !isTogetherNow) return@LaunchedEffect
+        var phase = 0f
+        while (true) {
+            val style = map.style ?: break
+            val layer = style.getLayerAs<CircleLayer>(LAYER_TOGETHER_HALO) ?: break
+            val wave = (kotlin.math.sin(phase.toDouble()) * 0.5 + 0.5).toFloat()
+            layer.setProperties(
+                PropertyFactory.circleRadius(36f + wave * 18f),
+                PropertyFactory.circleOpacity(0.12f + wave * 0.16f),
+                PropertyFactory.circleStrokeOpacity(0.28f + wave * 0.35f),
+            )
+            phase += 0.18f
+            delay(45L)
+        }
+    }
+
+    // Retry loading style automatically if initial style fetch failed
+    LaunchedEffect(mapLibreMap, styleReady, tilesOverTor, torSocksPort) {
+        if (mapLibreMap != null && !styleReady) {
+            delay(5_000L)
+            if (!styleReady) {
+                styleRetryNonce++
+            }
+        }
+    }
+
+    // History polyline updates only when history changes (not at 60fps animation cadence)
+    LaunchedEffect(mapLibreMap, styleReady, historyOverlay) {
+        val map = mapLibreMap ?: return@LaunchedEffect
+        if (!styleReady) return@LaunchedEffect
+        val style = map.style ?: return@LaunchedEffect
+        renderHistoryOverlay(style, historyOverlay)
+    }
+
+    // Redraw animated markers smoothly on 60fps interpolated positions or state updates
     LaunchedEffect(
         mapLibreMap,
         styleReady,
@@ -203,37 +283,48 @@ fun MapLibreMapView(
         partnerMarker,
         animSelfLatLng,
         animPartnerLatLng,
-        historyOverlay,
     ) {
         val map = mapLibreMap ?: return@LaunchedEffect
         if (!styleReady) return@LaunchedEffect
         val style = map.style ?: return@LaunchedEffect
-        renderScene(
+        renderMarkersScene(
             map = map,
             style = style,
             renderer = bitmapRenderer,
+            activeImages = activeStyleImages,
             density = density,
             selfMarker = selfMarker,
             partnerMarker = partnerMarker,
             selfPos = animSelfLatLng,
             partnerPos = animPartnerLatLng,
-            historyOverlay = historyOverlay,
         )
     }
 
-    // Initial auto-frame once coordinates exist + manual camera FAB trigger
-    val hasCoords = selfMarker != null || partnerMarker != null
-    LaunchedEffect(mapLibreMap, hasCoords) {
+    // Initial auto-frame on first coordinate + re-frame when partner arrives + manual camera trigger
+    val hasAnyCoord = selfMarker != null || partnerMarker != null
+    val hasBothCoords = selfMarker != null && partnerMarker != null
+    LaunchedEffect(mapLibreMap, hasAnyCoord, hasBothCoords) {
         val map = mapLibreMap ?: return@LaunchedEffect
-        if (!initialCameraFramed && hasCoords) {
-            initialCameraFramed = true
-            moveCameraSafely(map, selfMarker, partnerMarker, MapCameraTarget.BOTH)
+        if (!framedBoth && hasBothCoords) {
+            framedSingle = true
+            framedBoth = true
+            moveCameraSafely(mapView, map, selfMarker, partnerMarker, MapCameraTarget.BOTH)
+        } else if (!framedSingle && hasAnyCoord) {
+            framedSingle = true
+            moveCameraSafely(mapView, map, selfMarker, partnerMarker, MapCameraTarget.BOTH)
         }
     }
-    LaunchedEffect(mapLibreMap, cameraTarget, cameraTrigger) {
+    LaunchedEffect(mapLibreMap, cameraTarget, cameraTrigger, cameraFocusPoint) {
         if (cameraTrigger > 0) {
             val map = mapLibreMap ?: return@LaunchedEffect
-            moveCameraSafely(map, selfMarker, partnerMarker, cameraTarget)
+            if (cameraFocusPoint != null) {
+                map.animateCamera(
+                    CameraUpdateFactory.newLatLngZoom(LatLng(cameraFocusPoint.lat, cameraFocusPoint.lng), 16.0),
+                    650,
+                )
+            } else {
+                moveCameraSafely(mapView, map, selfMarker, partnerMarker, cameraTarget)
+            }
         }
     }
 
@@ -244,6 +335,10 @@ fun MapLibreMapView(
                     mapLibreMap = map
                     map.uiSettings.isCompassEnabled = false
                     map.uiSettings.isRotateGesturesEnabled = true
+                    map.addOnMapLongClickListener { latLng ->
+                        latestLongClick(latLng.latitude, latLng.longitude)
+                        true
+                    }
                 }
             }
         },
@@ -262,6 +357,16 @@ private fun buildMapTilesHttpClient(
         .readTimeout(25, TimeUnit.SECONDS)
 
     if (tilesOverTor) {
+        builder.dns(
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    if (hostname == "127.0.0.1" || hostname.equals("localhost", ignoreCase = true)) {
+                        return Dns.SYSTEM.lookup(hostname)
+                    }
+                    throw UnknownHostException("Clearnet DNS disabled under tilesOverTor")
+                }
+            }
+        )
         if (torSocksPort != null && torSocksPort > 0) {
             builder.proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", torSocksPort)))
         } else {
@@ -301,6 +406,7 @@ private fun ensureCoupleLayers(style: Style) {
     addSource(SRC_REPLAY)
     addSource(SRC_CONNECT_ARC)
     addSource(SRC_TOGETHER_HALO)
+    addSource(SRC_SHARED_PLACES)
     addSource(SRC_DISTANCE_PILL)
     addSource(SRC_AVATARS)
 
@@ -359,6 +465,16 @@ private fun ensureCoupleLayers(style: Style) {
             ),
         )
     }
+    if (style.getLayer(LAYER_SHARED_PLACES) == null) {
+        style.addLayer(
+            SymbolLayer(LAYER_SHARED_PLACES, SRC_SHARED_PLACES).withProperties(
+                PropertyFactory.iconImage(Expression.get("img")),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true),
+                PropertyFactory.iconAnchor(Property.ICON_ANCHOR_CENTER),
+            ),
+        )
+    }
     if (style.getLayer(LAYER_DISTANCE_PILL) == null) {
         style.addLayer(
             SymbolLayer(LAYER_DISTANCE_PILL, SRC_DISTANCE_PILL).withProperties(
@@ -380,18 +496,34 @@ private fun ensureCoupleLayers(style: Style) {
     }
 }
 
-private fun renderScene(
-    map: MapLibreMap,
+private fun renderSharedPlacesOverlay(
     style: Style,
     renderer: MapMarkerBitmapRenderer,
-    density: Float,
-    selfMarker: MapMarkerData?,
-    partnerMarker: MapMarkerData?,
-    selfPos: LatLngPair?,
-    partnerPos: LatLngPair?,
+    activeImages: MutableMap<String, String>,
+    places: List<MapPlacePin>,
+) {
+    val activeKeys = mutableSetOf<String>()
+    val features = places.map { place ->
+        val slot = "place_${place.placeId}"
+        val imgId = "place_pin_${place.placeId}_${place.emoji}_${place.name}"
+        activeKeys += slot
+        ensureStyleSlotImage(style, activeImages, slot, imgId) {
+            renderer.renderSharedPlacePin(cacheKey = imgId, name = place.name, emoji = place.emoji)
+        }
+        Feature.fromGeometry(Point.fromLngLat(place.lng, place.lat)).apply {
+            addStringProperty("img", imgId)
+        }
+    }
+    activeImages.keys.filter { it.startsWith("place_") && it !in activeKeys }.forEach { staleSlot ->
+        clearStyleSlotImage(style, activeImages, staleSlot)
+    }
+    style.getSourceAs<GeoJsonSource>(SRC_SHARED_PLACES)?.setGeoJson(FeatureCollection.fromFeatures(features))
+}
+
+private fun renderHistoryOverlay(
+    style: Style,
     historyOverlay: HistoryRouteOverlay,
 ) {
-    // 1. Historical polyline routes
     style.getSourceAs<GeoJsonSource>(SRC_HISTORY_SELF)?.setGeoJson(
         buildLinesFeatureCollection(historyOverlay.selfSegments),
     )
@@ -403,7 +535,46 @@ private fun renderScene(
         historyOverlay.replayPartnerPoint?.let { Feature.fromGeometry(Point.fromLngLat(it.lng, it.lat)) },
     )
     style.getSourceAs<GeoJsonSource>(SRC_REPLAY)?.setGeoJson(FeatureCollection.fromFeatures(replayFeatures))
+}
 
+private fun ensureStyleSlotImage(
+    style: Style,
+    activeImages: MutableMap<String, String>,
+    slot: String,
+    newId: String,
+    bitmapProvider: () -> android.graphics.Bitmap,
+) {
+    val prevId = activeImages[slot]
+    if (prevId != null && prevId != newId) {
+        runCatching { style.removeImage(prevId) }
+    }
+    if (style.getImage(newId) == null) {
+        style.addImage(newId, bitmapProvider())
+    }
+    activeImages[slot] = newId
+}
+
+private fun clearStyleSlotImage(
+    style: Style,
+    activeImages: MutableMap<String, String>,
+    slot: String,
+) {
+    activeImages.remove(slot)?.let { prevId ->
+        runCatching { style.removeImage(prevId) }
+    }
+}
+
+private fun renderMarkersScene(
+    map: MapLibreMap,
+    style: Style,
+    renderer: MapMarkerBitmapRenderer,
+    activeImages: MutableMap<String, String>,
+    density: Float,
+    selfMarker: MapMarkerData?,
+    partnerMarker: MapMarkerData?,
+    selfPos: LatLngPair?,
+    partnerPos: LatLngPair?,
+) {
     // Effective live interpolated positions
     val effSelf = if (selfMarker != null) {
         val pos = selfPos ?: LatLngPair(selfMarker.lat, selfMarker.lng)
@@ -424,20 +595,22 @@ private fun renderScene(
 
         style.getSourceAs<GeoJsonSource>(SRC_CONNECT_ARC)?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
         style.getSourceAs<GeoJsonSource>(SRC_DISTANCE_PILL)?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+        clearStyleSlotImage(style, activeImages, "pill")
+        clearStyleSlotImage(style, activeImages, "self")
+        clearStyleSlotImage(style, activeImages, "partner")
         style.getSourceAs<GeoJsonSource>(SRC_TOGETHER_HALO)?.setGeoJson(
             FeatureCollection.fromFeature(Feature.fromGeometry(midPt)),
         )
 
-        val imgId = "pin_together_${effSelf.label}_${effPartner.label}_${effSelf.avatarPath}_${effPartner.avatarPath}"
-        if (style.getImage(imgId) == null) {
-            style.addImage(
-                imgId,
-                renderer.renderTogetherHeartPin(
-                    selfName = effSelf.label,
-                    selfAvatarPath = effSelf.avatarPath,
-                    partnerName = effPartner.label,
-                    partnerAvatarPath = effPartner.avatarPath,
-                ),
+        val imgId = "pin_together_${effSelf.label}_${effSelf.avatarSha256}_${effPartner.label}_${effPartner.avatarSha256}_${effSelf.avatarPath}_${effPartner.avatarPath}"
+        ensureStyleSlotImage(style, activeImages, "together", imgId) {
+            renderer.renderTogetherHeartPin(
+                selfName = effSelf.label,
+                selfAvatarPath = effSelf.avatarPath,
+                partnerName = effPartner.label,
+                partnerAvatarPath = effPartner.avatarPath,
+                selfAvatarSha256 = effSelf.avatarSha256,
+                partnerAvatarSha256 = effPartner.avatarSha256,
             )
         }
         val feat = Feature.fromGeometry(midPt).apply { addStringProperty("img", imgId) }
@@ -446,9 +619,10 @@ private fun renderScene(
     }
 
     style.getSourceAs<GeoJsonSource>(SRC_TOGETHER_HALO)?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+    clearStyleSlotImage(style, activeImages, "together")
 
     // 2. Curved arc + Distance pill when both exist and partner isn't paused
-    if (effSelf != null && effPartner != null && !effPartner.isPaused) {
+    if (effSelf != null && effPartner != null && !effSelf.isPaused && !effPartner.isPaused) {
         val arcPts = MapProximityPolicy.curvedArcPoints(effSelf.lat, effSelf.lng, effPartner.lat, effPartner.lng)
         val lineStr = LineString.fromLngLats(arcPts.map { Point.fromLngLat(it.lng, it.lat) })
         style.getSourceAs<GeoJsonSource>(SRC_CONNECT_ARC)?.setGeoJson(
@@ -460,8 +634,8 @@ private fun renderScene(
             GeoMath.distanceMeters(effSelf.lat, effSelf.lng, effPartner.lat, effPartner.lng),
         )
         val pillImgId = "pill_$distStr"
-        if (style.getImage(pillImgId) == null) {
-            style.addImage(pillImgId, renderer.renderDistancePill(distStr, isTogether = false))
+        ensureStyleSlotImage(style, activeImages, "pill", pillImgId) {
+            renderer.renderDistancePill(distStr, isTogether = false)
         }
         val pillFeat = Feature.fromGeometry(Point.fromLngLat(midArc.lng, midArc.lat)).apply {
             addStringProperty("img", pillImgId)
@@ -470,6 +644,7 @@ private fun renderScene(
     } else {
         style.getSourceAs<GeoJsonSource>(SRC_CONNECT_ARC)?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
         style.getSourceAs<GeoJsonSource>(SRC_DISTANCE_PILL)?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+        clearStyleSlotImage(style, activeImages, "pill")
     }
 
     // 3. Individual portrait pins with automatic screen-space fan-out if zoomed far out
@@ -485,10 +660,9 @@ private fun renderScene(
             val dy = pPt.y - sPt.y
             val distPx = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
             val minPx = MapProximityPolicy.OVERLAP_THRESHOLD_DP * density
-            if (distPx in 0.1f..minPx) {
+            if (distPx < minPx) {
+                val (ux, uy) = if (distPx >= 0.1f) (dx / distPx) to (dy / distPx) else (1f to 0f)
                 val push = (minPx - distPx) / 2f
-                val ux = dx / distPx
-                val uy = dy / distPx
                 val newS = map.projection.fromScreenLocation(PointF(sPt.x - ux * push, sPt.y - uy * push))
                 val newP = map.projection.fromScreenLocation(PointF(pPt.x + ux * push, pPt.y + uy * push))
                 renderSelfPos = LatLngPair(newS.latitude, newS.longitude)
@@ -499,19 +673,16 @@ private fun renderScene(
 
     val pinFeatures = mutableListOf<Feature>()
     if (effSelf != null && renderSelfPos != null) {
-        val imgId = "pin_self_${effSelf.label}_${effSelf.avatarPath}_${effSelf.isOnline}_${effSelf.batteryPct}"
-        if (style.getImage(imgId) == null) {
-            style.addImage(
-                imgId,
-                renderer.renderIndividualPin(
-                    cacheKey = imgId,
-                    displayName = effSelf.label,
-                    avatarPath = effSelf.avatarPath,
-                    isSelf = true,
-                    isOnline = effSelf.isOnline,
-                    isPaused = effSelf.isPaused,
-                    batteryPct = effSelf.batteryPct,
-                ),
+        val imgId = "pin_self_${effSelf.label}_${effSelf.avatarSha256}_${effSelf.avatarPath}_${effSelf.isOnline}_${effSelf.isPaused}_${effSelf.batteryPct}"
+        ensureStyleSlotImage(style, activeImages, "self", imgId) {
+            renderer.renderIndividualPin(
+                cacheKey = imgId,
+                displayName = effSelf.label,
+                avatarPath = effSelf.avatarPath,
+                isSelf = true,
+                isOnline = effSelf.isOnline,
+                isPaused = effSelf.isPaused,
+                batteryPct = effSelf.batteryPct,
             )
         }
         pinFeatures.add(
@@ -521,19 +692,16 @@ private fun renderScene(
         )
     }
     if (effPartner != null && renderPartnerPos != null) {
-        val imgId = "pin_partner_${effPartner.label}_${effPartner.avatarPath}_${effPartner.isOnline}_${effPartner.isPaused}_${effPartner.batteryPct}"
-        if (style.getImage(imgId) == null) {
-            style.addImage(
-                imgId,
-                renderer.renderIndividualPin(
-                    cacheKey = imgId,
-                    displayName = effPartner.label,
-                    avatarPath = effPartner.avatarPath,
-                    isSelf = false,
-                    isOnline = effPartner.isOnline,
-                    isPaused = effPartner.isPaused,
-                    batteryPct = effPartner.batteryPct,
-                ),
+        val imgId = "pin_partner_${effPartner.label}_${effPartner.avatarSha256}_${effPartner.avatarPath}_${effPartner.isOnline}_${effPartner.isPaused}_${effPartner.batteryPct}"
+        ensureStyleSlotImage(style, activeImages, "partner", imgId) {
+            renderer.renderIndividualPin(
+                cacheKey = imgId,
+                displayName = effPartner.label,
+                avatarPath = effPartner.avatarPath,
+                isSelf = false,
+                isOnline = effPartner.isOnline,
+                isPaused = effPartner.isPaused,
+                batteryPct = effPartner.batteryPct,
             )
         }
         pinFeatures.add(
@@ -556,6 +724,7 @@ private fun buildLinesFeatureCollection(segments: List<List<LatLngPair>>): Featu
 }
 
 private fun moveCameraSafely(
+    mapView: MapView,
     map: MapLibreMap,
     self: MapMarkerData?,
     partner: MapMarkerData?,
@@ -581,7 +750,14 @@ private fun moveCameraSafely(
                         .include(LatLng(self.lat, self.lng))
                         .include(LatLng(partner.lat, partner.lng))
                         .build()
-                    map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 160), 750)
+                    val minDim = minOf(mapView.width, mapView.height)
+                    val safePad = if (minDim > 0) (minDim / 5).coerceIn(24, 150) else 120
+                    runCatching {
+                        map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, safePad), 750)
+                    }.onFailure {
+                        val mid = LatLng((self.lat + partner.lat) / 2.0, (self.lng + partner.lng) / 2.0)
+                        map.animateCamera(CameraUpdateFactory.newLatLngZoom(mid, 13.5), 650)
+                    }
                 }
             } else {
                 val only = partner ?: self ?: return

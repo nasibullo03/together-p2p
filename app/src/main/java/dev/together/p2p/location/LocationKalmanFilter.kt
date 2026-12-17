@@ -82,8 +82,13 @@ class LocationKalmanFilter {
         lng = prevLng + gain * (sample.lng - prevLng)
         varianceM2 = ((1.0 - gain) * predictedVariance).coerceAtLeast(9.0)
 
-        lastElapsedNanos = sample.elapsedRealtimeNanos
-        lastFixUtcMs = fixUtcMs
+        val prevElapsedNanos = lastElapsedNanos
+        if (sample.elapsedRealtimeNanos > prevElapsedNanos || prevElapsedNanos <= 0L) {
+            lastElapsedNanos = sample.elapsedRealtimeNanos
+        }
+        if (fixUtcMs >= lastFixUtcMs) {
+            lastFixUtcMs = fixUtcMs
+        }
 
         val smoothedStepSpeed = (GeoMath.distanceMeters(prevLat, prevLng, lat, lng) / max(0.5, dtSec)).toFloat()
         val rawSpeed = if (sample.speedMps > 0.2f) sample.speedMps else smoothedStepSpeed
@@ -115,14 +120,23 @@ class LocationKalmanFilter {
         lat = sample.lat
         lng = sample.lng
         varianceM2 = clampedAcc.toDouble() * clampedAcc.toDouble()
-        lastElapsedNanos = sample.elapsedRealtimeNanos
-        lastFixUtcMs = fixUtcMs
-        smoothedSpeedMps = sample.speedMps.coerceIn(0f, 50f)
+        val prevElapsedNanos = lastElapsedNanos
+        if (sample.elapsedRealtimeNanos > prevElapsedNanos || prevElapsedNanos <= 0L) {
+            lastElapsedNanos = sample.elapsedRealtimeNanos
+        }
+        if (fixUtcMs >= lastFixUtcMs) {
+            lastFixUtcMs = fixUtcMs
+        }
+        smoothedSpeedMps = if (fixUtcMs < System.currentTimeMillis() - 60_000L) 0f else sample.speedMps.coerceIn(0f, 50f)
         if (sample.bearingDeg != 0f) {
             val rad = Math.toRadians(sample.bearingDeg.toDouble())
             bearSin = sin(rad)
             bearCos = cos(rad)
             hasBearing = true
+        } else {
+            bearSin = 0.0
+            bearCos = 1.0
+            hasBearing = false
         }
     }
 

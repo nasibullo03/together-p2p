@@ -30,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -80,13 +81,16 @@ class PeerChannelManager(
     private val inFlightSentAtMs = ConcurrentHashMap<Long, Long>()
     private val forceDialRequested = AtomicBoolean(false)
     private val nextProbeCounter = AtomicLong(1L)
+    private val dialGeneration = AtomicLong(0L)
 
     private var activeSocket: Socket? = null
     private var activeSession: NoiseSession? = null
     private var activeOutput: OutputStream? = null
     private var activeSessionIsOutbound = false
     private var activeSessionSupportsV2 = false
+    private var activeSessionSupportsV3 = false
     private var v2ReadyFiredForSession = false
+    private var v3ReadyFiredForSession = false
     private var collectorsJob: Job? = null
     private var inboundJob: Job? = null
     private var heartbeatJob: Job? = null
@@ -107,6 +111,18 @@ class PeerChannelManager(
     private val _partnerSupportsV2 = MutableStateFlow(false)
     val partnerSupportsV2: StateFlow<Boolean> = _partnerSupportsV2.asStateFlow()
 
+    private val _partnerProtocolCaps = MutableStateFlow(0)
+    val partnerProtocolCaps: StateFlow<Int> = _partnerProtocolCaps.asStateFlow()
+
+    val partnerSupportsV3: Boolean
+        get() = (_partnerProtocolCaps.value and PeerMessage.CAP_V3_ROMANTIC) != 0
+
+    data class PartnerPlaceAssignment(
+        val placeId: String?,
+        val placeName: String?,
+        val placeEmoji: String?,
+    )
+
     private val _lastDialStatus = MutableStateFlow<String?>(null)
     val lastDialStatus: StateFlow<String?> = _lastDialStatus.asStateFlow()
 
@@ -121,14 +137,19 @@ class PeerChannelManager(
     var onPingNowReceived: (() -> Unit)? = null
     var onPeerConnected: (() -> Unit)? = null
     var onPulseReceived: ((PeerMessage.PulsePacket) -> Unit)? = null
+    var onMoodNoteReceived: (suspend (PeerMessage.MoodNotePacket) -> Unit)? = null
+    var onSharedPlaceSyncReceived: (suspend (PeerMessage.SharedPlaceSyncPacket) -> Unit)? = null
+    var evaluatePartnerPlace: (suspend (Double, Double, Boolean) -> PartnerPlaceAssignment?)? = null
     var onHistoryMessageReceived: (suspend (PeerMessage) -> Unit)? = null
     var onV2SessionReady: (suspend () -> Unit)? = null
+    var onV3SessionReady: (suspend () -> Unit)? = null
     var batterySnapshotProvider: (() -> Pair<Int?, Boolean>)? = null
     var activityStateProvider: (() -> ActivityState)? = null
 
     fun startIfPaired() {
         val (id, ca) = prefsStore.loadIdentityKeys() ?: return
         val pair = prefsStore.loadPairConfig() ?: return
+        if (!pair.sasVerified) return
         val settings = prefsStore.loadSettings()
         dutySleeping = false
 
@@ -226,6 +247,7 @@ class PeerChannelManager(
         }
         torManager.forceWakeActiveSignal()
         if (isTorConnected(st)) {
+            dialGeneration.incrementAndGet()
             outboundDialJob?.cancel()
             outboundDialJob = null
             scheduleOutboundDial()
@@ -262,12 +284,14 @@ class PeerChannelManager(
 
     suspend fun sleepForDutyCycle() = withContext(Dispatchers.IO) {
         dutySleeping = true
+        dialGeneration.incrementAndGet()
         outboundDialJob?.cancel()
         heartbeatJob?.cancel()
         inboundJob?.cancel()
         sessionMutex.withLock {
             closeActiveSessionObjects()
         }
+        _presenceStatus.value = null
         _peerConnected.value = false
         torManager.sleepNetwork()
     }
@@ -281,8 +305,17 @@ class PeerChannelManager(
         val outbox = outboxProvider()
         when (message) {
             is PeerMessage.LocationPacket -> outbox.enqueueLatestLocation(message)
-            is PeerMessage.PulsePacket -> outbox.enqueuePulse(message)
+            is PeerMessage.PulsePacket -> {
+                val safePulse = if (message.pulseType.isV3Only && activeSessionSupportsV2 && !partnerSupportsV3) {
+                    message.copy(pulseType = message.pulseType.toLegacyCompat())
+                } else {
+                    message
+                }
+                outbox.enqueuePulse(safePulse)
+            }
             is PeerMessage.ProfilePacket -> outbox.enqueueProfile(message)
+            is PeerMessage.MoodNotePacket -> outbox.replaceMoodNote(message)
+            is PeerMessage.SharedPlaceSyncPacket -> outbox.replaceSharedPlacesSync(message)
             else -> Unit
         }
         flushOutboxNow()
@@ -322,8 +355,25 @@ class PeerChannelManager(
                 if (prevSentAt != null && now - prevSentAt < OUTBOX_RETRY_DEBOUNCE_MS) {
                     continue
                 }
+                // Protect unpatched pre-V3 peers from receiving V3-only CBOR packets
+                val wireMessage = when (val m = item.message) {
+                    is PeerMessage.MoodNotePacket,
+                    is PeerMessage.SharedPlaceSyncPacket,
+                    -> {
+                        if (!activeSessionSupportsV3) continue
+                        m
+                    }
+                    is PeerMessage.PulsePacket -> {
+                        if (m.pulseType.isV3Only && !activeSessionSupportsV3) {
+                            if (activeSessionSupportsV2) m.copy(pulseType = m.pulseType.toLegacyCompat()) else continue
+                        } else {
+                            m
+                        }
+                    }
+                    else -> m
+                }
                 val ok = runCatching {
-                    val frame = session.encryptMessage(item.message)
+                    val frame = session.encryptMessage(wireMessage)
                     FrameCodec.writeFrame(out, frame)
                     true
                 }.getOrDefault(false)
@@ -356,8 +406,11 @@ class PeerChannelManager(
                 activeOutput = socket.getOutputStream()
                 activeSessionIsOutbound = isOutbound
                 activeSessionSupportsV2 = false
-        _partnerSupportsV2.value = false
+                activeSessionSupportsV3 = false
+                _partnerSupportsV2.value = false
+                _partnerProtocolCaps.value = 0
                 v2ReadyFiredForSession = false
+                v3ReadyFiredForSession = false
                 inFlightSentAtMs.clear()
                 _sessionFingerprint.value = session.keyFingerprint()
                 _sessionCreatedAtMs.value = System.currentTimeMillis()
@@ -388,9 +441,13 @@ class PeerChannelManager(
         activeOutput = null
         activeSessionIsOutbound = false
         activeSessionSupportsV2 = false
+        activeSessionSupportsV3 = false
         _partnerSupportsV2.value = false
+        _partnerProtocolCaps.value = 0
         v2ReadyFiredForSession = false
+        v3ReadyFiredForSession = false
         inFlightSentAtMs.clear()
+        _presenceStatus.value = null
     }
 
     private suspend fun closeDeadSessionForNetworkSwitch() {
@@ -404,10 +461,11 @@ class PeerChannelManager(
     private fun scheduleOutboundDial(bypassTorStatusCheck: Boolean = false) {
         if (dutySleeping || _peerConnected.value) return
         if (outboundDialJob?.isActive == true) return
+        val myGeneration = dialGeneration.incrementAndGet()
         outboundDialJob = scope.launch(Dispatchers.IO) {
             var backoffMs = dialRetryInitialDelayMs
             var attempt = 0
-            while (isActive && !dutySleeping && !_peerConnected.value &&
+            while (isActive && dialGeneration.get() == myGeneration && !dutySleeping && !_peerConnected.value &&
                 (bypassTorStatusCheck || isTorConnected(torManager.status.value))
             ) {
                 attempt++
@@ -422,14 +480,14 @@ class PeerChannelManager(
                 val forced = forceDialRequested.getAndSet(false)
                 if (attempt == 1 && !forced && !selfPrimary && !bypassTorStatusCheck) {
                     delay(SECONDARY_INITIATOR_STAGGER_MS)
-                    if (!isActive || dutySleeping || _peerConnected.value) return@launch
+                    if (!isActive || dialGeneration.get() != myGeneration || dutySleeping || _peerConnected.value) return@launch
                 }
 
                 val plan = HiddenServicePlanner.plan(id, pair, settings.onionRotationEnabled)
                 val targets = (plan.partnerAddresses + pair.partnerOnionAddress).distinct()
 
                 for (addr in targets) {
-                    if (!isActive || dutySleeping || _peerConnected.value) return@launch
+                    if (!isActive || dialGeneration.get() != myGeneration || dutySleeping || _peerConnected.value) return@launch
                     _lastDialStatus.value = "Попытка #$attempt: подключение к партнёру…"
                     val socketResult = runCatching {
                         dialOverride?.invoke(addr) ?: torManager.dialPartner(addr)
@@ -440,6 +498,11 @@ class PeerChannelManager(
                         _lastDialStatus.value = "Попытка #$attempt: $reason"
                         continue
                     }
+                    if (!isActive || dialGeneration.get() != myGeneration || dutySleeping) {
+                        runCatching { socket.close() }
+                        return@launch
+                    }
+                    runCatching { socket.soTimeout = INBOUND_HANDSHAKE_TIMEOUT_MS }
                     val eph = CryptoEngine.generateEphemeralSessionKey()
                     val sessionResult = try {
                         runCatching {
@@ -457,6 +520,12 @@ class PeerChannelManager(
                     }
                     val session = sessionResult.getOrNull()
                     if (session != null) {
+                        if (!isActive || dialGeneration.get() != myGeneration || dutySleeping) {
+                            runCatching { session.close() }
+                            runCatching { socket.close() }
+                            return@launch
+                        }
+                        runCatching { socket.soTimeout = TorTransportManager.SESSION_IDLE_READ_TIMEOUT_MS }
                         installSession(
                             socket = socket,
                             session = session,
@@ -536,8 +605,11 @@ class PeerChannelManager(
                 activeOutput = socket.getOutputStream()
                 activeSessionIsOutbound = isOutbound
                 activeSessionSupportsV2 = false
-        _partnerSupportsV2.value = false
+                activeSessionSupportsV3 = false
+                _partnerSupportsV2.value = false
+                _partnerProtocolCaps.value = 0
                 v2ReadyFiredForSession = false
+                v3ReadyFiredForSession = false
                 inFlightSentAtMs.clear()
                 _sessionFingerprint.value = session.keyFingerprint()
                 _sessionCreatedAtMs.value = ephCreatedAt
@@ -598,7 +670,7 @@ class PeerChannelManager(
             chunkIndex = 0,
             totalChunks = 1,
             avatarChunk = ByteArray(0),
-            protocolCaps = PeerMessage.CAP_V2_FEATURES,
+            protocolCaps = PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC,
         )
         sendDirectControlPacket(manifest)
     }
@@ -635,7 +707,12 @@ class PeerChannelManager(
             try {
                 while (isActive) {
                     val frame = FrameCodec.readFrame(input)
-                    val msg = session.decryptMessage(frame)
+                    val msg = try {
+                        session.decryptMessage(frame)
+                    } catch (se: SerializationException) {
+                        Log.w(TAG, "Ignoring unsupported peer message subtype: ${se.message}")
+                        continue
+                    }
                     handleInboundMessage(msg, output, session)
                 }
             } catch (t: Exception) {
@@ -668,29 +745,43 @@ class PeerChannelManager(
         }
     }
 
-    private suspend fun markPartnerSupportsV2(session: NoiseSession) {
-        val shouldStart = sessionMutex.withLock {
-            if (activeSession !== session) return@withLock false
+    private suspend fun markPartnerCaps(session: NoiseSession, caps: Int) {
+        val isV3 = (caps and PeerMessage.CAP_V3_ROMANTIC) != 0
+        val (shouldStartHeartbeat, shouldNotifyV2, shouldNotifyV3) = sessionMutex.withLock {
+            if (activeSession !== session) return@withLock Triple(false, false, false)
             val needHeartbeat = !activeSessionSupportsV2
             activeSessionSupportsV2 = true
             _partnerSupportsV2.value = true
-            needHeartbeat
-        }
-        if (shouldStart) {
-            startHeartbeatLoop(session)
-        }
-        val shouldNotifyReady = sessionMutex.withLock {
-            if (activeSession === session && !v2ReadyFiredForSession) {
+            if (isV3) activeSessionSupportsV3 = true
+            _partnerProtocolCaps.value = _partnerProtocolCaps.value or PeerMessage.CAP_V2_FEATURES or caps
+            val notifyV2 = if (!v2ReadyFiredForSession) {
                 v2ReadyFiredForSession = true
                 true
             } else {
                 false
             }
+            val notifyV3 = if (activeSessionSupportsV3 && !v3ReadyFiredForSession) {
+                v3ReadyFiredForSession = true
+                true
+            } else {
+                false
+            }
+            Triple(needHeartbeat, notifyV2, notifyV3)
         }
-        if (shouldNotifyReady) {
+        if (shouldStartHeartbeat) {
+            startHeartbeatLoop(session)
+        }
+        if (shouldNotifyV2) {
             onV2SessionReady?.invoke()
         }
+        if (shouldNotifyV3) {
+            onV3SessionReady?.invoke()
+            scope.launch(Dispatchers.IO) { flushOutboxNow() }
+        }
     }
+
+    private suspend fun markPartnerSupportsV2(session: NoiseSession) =
+        markPartnerCaps(session, PeerMessage.CAP_V2_FEATURES)
 
     private suspend fun maybeRequestAvatarIfMismatch(partnerSha256: String?, session: NoiseSession) {
         val expectedSha = partnerSha256?.takeIf { it.isNotBlank() } ?: return
@@ -710,7 +801,7 @@ class PeerChannelManager(
         val avatarBytes = profile.avatarPath
             ?.let { path -> runCatching { File(path).takeIf { it.exists() }?.readBytes() }.getOrNull() }
             ?: ByteArray(0)
-        val chunkSize = 16_384
+        val chunkSize = 12_288
         if (avatarBytes.isEmpty()) {
             val pkt = PeerMessage.ProfilePacket(
                 seqId = prefsStore.nextSeqId(),
@@ -719,7 +810,7 @@ class PeerChannelManager(
                 chunkIndex = 0,
                 totalChunks = 1,
                 avatarChunk = ByteArray(0),
-                protocolCaps = PeerMessage.CAP_V2_FEATURES,
+                protocolCaps = PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC,
             )
             replaceAndSendProfile(listOf(pkt))
             return
@@ -735,7 +826,7 @@ class PeerChannelManager(
                 chunkIndex = i,
                 totalChunks = total,
                 avatarChunk = avatarBytes.copyOfRange(start, end),
-                protocolCaps = PeerMessage.CAP_V2_FEATURES,
+                protocolCaps = PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC,
             )
         }
         replaceAndSendProfile(batch)
@@ -788,23 +879,26 @@ class PeerChannelManager(
                     measuredAtUtcMs = now,
                 )
                 val prev = partnerDao.getPartnerState()
-                partnerDao.upsert(
-                    PartnerStateEntity(
-                        displayName = msg.displayName.ifBlank { prev?.displayName ?: "Партнёр" }.take(32),
-                        lat = prev?.lat,
-                        lng = prev?.lng,
-                        accuracyMeters = prev?.accuracyMeters,
-                        batteryPct = msg.batteryPct ?: prev?.batteryPct,
-                        isCharging = msg.isCharging,
-                        isPaused = msg.isPaused,
-                        lastSeenUtcMs = maxOf(prev?.lastSeenUtcMs ?: 0L, msg.responderTimestampMs),
-                        avatarSha256 = prev?.avatarSha256,
-                        avatarPath = prev?.avatarPath,
-                        speedMps = prev?.speedMps ?: 0f,
-                        bearingDeg = prev?.bearingDeg ?: 0f,
-                        activityState = msg.activityState.name,
-                    )
+                val updated = (prev ?: PartnerStateEntity(
+                    displayName = "Партнёр",
+                    lat = null,
+                    lng = null,
+                    accuracyMeters = null,
+                    batteryPct = null,
+                    isCharging = false,
+                    isPaused = msg.isPaused,
+                    lastSeenUtcMs = msg.responderTimestampMs,
+                    avatarSha256 = null,
+                    avatarPath = null,
+                )).copy(
+                    displayName = msg.displayName.ifBlank { prev?.displayName ?: "Партнёр" }.take(32),
+                    batteryPct = msg.batteryPct ?: prev?.batteryPct,
+                    isCharging = msg.isCharging,
+                    isPaused = msg.isPaused,
+                    lastSeenUtcMs = maxOf(prev?.lastSeenUtcMs ?: 0L, msg.responderTimestampMs),
+                    activityState = msg.activityState.name,
                 )
+                partnerDao.upsert(updated)
                 maybeRequestAvatarIfMismatch(msg.avatarSha256, session)
             }
             is PeerMessage.ProfileRequestPacket -> {
@@ -812,27 +906,51 @@ class PeerChannelManager(
                 sendFullAvatarChunksToPartner()
             }
             is PeerMessage.LocationPacket -> {
-                if ((msg.protocolCaps and PeerMessage.CAP_V2_FEATURES) != 0) {
-                    markPartnerSupportsV2(session)
+                if ((msg.protocolCaps and (PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC)) != 0) {
+                    markPartnerCaps(session, msg.protocolCaps)
                 }
                 val prev = partnerDao.getPartnerState()
-                val isNewer = prev == null || msg.timestampUtcMs >= prev.lastSeenUtcMs
+                val prevLocationTs = when {
+                    prev == null -> 0L
+                    prev.lastLocationUtcMs > 0L -> prev.lastLocationUtcMs
+                    prev.lat != null -> prev.lastSeenUtcMs
+                    else -> 0L
+                }
+                val isNewer = prev == null || msg.timestampUtcMs >= prevLocationTs
                 if (isNewer) {
+                    val nextLat = if (msg.isPaused) prev?.lat else msg.lat
+                    val nextLng = if (msg.isPaused) prev?.lng else msg.lng
+                    val placeAssignment = if (nextLat != null && nextLng != null) {
+                        evaluatePartnerPlace?.invoke(nextLat, nextLng, msg.isPaused)
+                    } else null
+                    val base = prev ?: PartnerStateEntity(
+                        displayName = "Партнёр",
+                        lat = null,
+                        lng = null,
+                        accuracyMeters = null,
+                        batteryPct = null,
+                        isCharging = false,
+                        isPaused = msg.isPaused,
+                        lastSeenUtcMs = msg.timestampUtcMs,
+                        avatarSha256 = null,
+                        avatarPath = null,
+                    )
                     partnerDao.upsert(
-                        PartnerStateEntity(
-                            displayName = prev?.displayName ?: "Партнёр",
-                            lat = if (msg.isPaused) prev?.lat else msg.lat,
-                            lng = if (msg.isPaused) prev?.lng else msg.lng,
+                        base.copy(
+                            lat = nextLat,
+                            lng = nextLng,
                             accuracyMeters = if (msg.isPaused) prev?.accuracyMeters else msg.accuracyMeters,
                             batteryPct = msg.batteryPct,
                             isCharging = msg.isCharging,
                             isPaused = msg.isPaused,
-                            lastSeenUtcMs = msg.timestampUtcMs,
-                            avatarSha256 = prev?.avatarSha256,
-                            avatarPath = prev?.avatarPath,
+                            lastSeenUtcMs = maxOf(prev?.lastSeenUtcMs ?: 0L, msg.timestampUtcMs),
                             speedMps = if (msg.isPaused) 0f else msg.speedMps,
                             bearingDeg = if (msg.isPaused) (prev?.bearingDeg ?: 0f) else msg.bearing,
                             activityState = if (msg.isPaused) ActivityState.STILL.name else msg.activityState.name,
+                            lastLocationUtcMs = msg.timestampUtcMs,
+                            currentPlaceId = placeAssignment?.placeId ?: if (msg.isPaused) null else base.currentPlaceId,
+                            currentPlaceName = placeAssignment?.placeName ?: if (msg.isPaused) null else base.currentPlaceName,
+                            currentPlaceEmoji = placeAssignment?.placeEmoji ?: if (msg.isPaused) null else base.currentPlaceEmoji,
                         )
                     )
                 }
@@ -840,14 +958,18 @@ class PeerChannelManager(
                 sendAck(output, session, msg.seqId)
             }
             is PeerMessage.ProfilePacket -> {
-                if ((msg.protocolCaps and PeerMessage.CAP_V2_FEATURES) != 0) {
-                    markPartnerSupportsV2(session)
+                if ((msg.protocolCaps and (PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC)) != 0) {
+                    markPartnerCaps(session, msg.protocolCaps)
                 }
                 val prev = partnerDao.getPartnerState()
                 var savedAvatarPath = prev?.avatarPath
                 var verifiedSha = prev?.avatarSha256
                 val sha = msg.avatarSha256
-                if (sha != null && msg.avatarChunk.isNotEmpty() &&
+                if (sha == null && msg.avatarChunk.isEmpty() && msg.totalChunks == 1) {
+                    savedAvatarPath?.let { runCatching { File(it).delete() } }
+                    savedAvatarPath = null
+                    verifiedSha = null
+                } else if (sha != null && msg.avatarChunk.isNotEmpty() &&
                     msg.totalChunks in 1..32 &&
                     msg.chunkIndex in 0 until msg.totalChunks &&
                     msg.avatarChunk.size <= 32_768
@@ -879,21 +1001,23 @@ class PeerChannelManager(
                         avatarChunks.remove(sha)
                     }
                 }
+                val base = prev ?: PartnerStateEntity(
+                    displayName = msg.displayName.take(32),
+                    lat = null,
+                    lng = null,
+                    accuracyMeters = null,
+                    batteryPct = null,
+                    isCharging = false,
+                    isPaused = false,
+                    lastSeenUtcMs = System.currentTimeMillis(),
+                    avatarSha256 = null,
+                    avatarPath = null,
+                )
                 partnerDao.upsert(
-                    PartnerStateEntity(
+                    base.copy(
                         displayName = msg.displayName.take(32),
-                        lat = prev?.lat,
-                        lng = prev?.lng,
-                        accuracyMeters = prev?.accuracyMeters,
-                        batteryPct = prev?.batteryPct,
-                        isCharging = prev?.isCharging ?: false,
-                        isPaused = prev?.isPaused ?: false,
-                        lastSeenUtcMs = prev?.lastSeenUtcMs ?: System.currentTimeMillis(),
                         avatarSha256 = verifiedSha,
                         avatarPath = savedAvatarPath,
-                        speedMps = prev?.speedMps ?: 0f,
-                        bearingDeg = prev?.bearingDeg ?: 0f,
-                        activityState = prev?.activityState ?: ActivityState.STILL.name,
                     )
                 )
                 if (msg.avatarChunk.isEmpty()) {
@@ -904,13 +1028,23 @@ class PeerChannelManager(
                 }
             }
             is PeerMessage.PulsePacket -> {
-                if ((msg.protocolCaps and PeerMessage.CAP_V2_FEATURES) != 0) {
-                    markPartnerSupportsV2(session)
+                if ((msg.protocolCaps and (PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC)) != 0) {
+                    markPartnerCaps(session, msg.protocolCaps)
                 }
                 if (msg.pulseType == PulseType.PING_NOW) {
                     onPingNowReceived?.invoke()
                 }
                 onPulseReceived?.invoke(msg)
+                sendAck(output, session, msg.seqId)
+            }
+            is PeerMessage.MoodNotePacket -> {
+                markPartnerCaps(session, msg.protocolCaps)
+                onMoodNoteReceived?.invoke(msg)
+                sendAck(output, session, msg.seqId)
+            }
+            is PeerMessage.SharedPlaceSyncPacket -> {
+                markPartnerCaps(session, msg.protocolCaps)
+                onSharedPlaceSyncReceived?.invoke(msg)
                 sendAck(output, session, msg.seqId)
             }
             is PeerMessage.HistorySyncCursor,

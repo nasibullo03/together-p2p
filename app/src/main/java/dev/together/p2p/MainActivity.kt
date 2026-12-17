@@ -7,6 +7,7 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -19,6 +20,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
@@ -27,6 +30,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
@@ -40,19 +44,30 @@ class MainActivity : FragmentActivity() {
     private val viewModel: MainViewModel by viewModels()
     private var unlocked by mutableStateOf(false)
     private var promptActive = false
+    private var pendingDeepLinkUri: String? = null
+    private var lockDeviceMissingSecurity by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         applyTaskDescription()
-        viewModel.handleIncomingPairingUri(intent?.dataString)
 
         val lockRequired = viewModel.state.value.settings.appSettings.appLockEnabled
-        unlocked = !lockRequired || !canAuthenticateDevice()
+        unlocked = if (savedInstanceState != null) {
+            savedInstanceState.getBoolean(KEY_UNLOCKED, !lockRequired)
+        } else {
+            !lockRequired
+        }
+        lockDeviceMissingSecurity = lockRequired && !canAuthenticateDevice()
+        pendingDeepLinkUri = intent?.dataString
+        if (unlocked || !lockRequired) {
+            consumePendingDeepLink()
+        }
 
         setContent {
             val uiState by viewModel.state.collectAsStateWithLifecycle()
             val lockEnabled = uiState.settings.appSettings.appLockEnabled
+            val isUnlockedNow = unlocked || !lockEnabled
             LaunchedEffect(lockEnabled) {
                 if (lockEnabled) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -60,12 +75,19 @@ class MainActivity : FragmentActivity() {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
             }
+            LaunchedEffect(isUnlockedNow) {
+                if (isUnlockedNow) {
+                    consumePendingDeepLink()
+                    viewModel.onActivityStarted()
+                    viewModel.refreshPermissions()
+                }
+            }
             TogetherTheme(
                 darkTheme = isSystemInDarkTheme(),
                 themeMode = uiState.settings.appSettings.themeMode,
             ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    if (unlocked || !lockEnabled) {
+                    if (isUnlockedNow) {
                         AppNavHost(viewModel = viewModel, state = uiState)
                     } else {
                         Column(
@@ -75,7 +97,25 @@ class MainActivity : FragmentActivity() {
                             verticalArrangement = Arrangement.Center,
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            Text("Приложение заблокировано")
+                            Text("Приложение заблокировано", style = MaterialTheme.typography.titleMedium)
+                            if (lockDeviceMissingSecurity) {
+                                Text(
+                                    text = "На устройстве не настроен PIN-код или биометрия. Настройте защиту экрана в параметрах Android, чтобы открыть приложение.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(top = 12.dp),
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+                                        }
+                                    },
+                                    modifier = Modifier.padding(top = 16.dp),
+                                ) {
+                                    Text("Открыть настройки безопасности")
+                                }
+                            }
                             Button(
                                 onClick = { promptUnlock() },
                                 modifier = Modifier.padding(top = 16.dp),
@@ -89,29 +129,54 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(KEY_UNLOCKED, unlocked)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun consumePendingDeepLink() {
+        val raw = pendingDeepLinkUri ?: return
+        pendingDeepLinkUri = null
+        intent?.data = null
+        viewModel.handleIncomingPairingUri(raw)
+    }
+
     override fun onStart() {
         super.onStart()
-        viewModel.onActivityStarted()
         val lockRequired = viewModel.state.value.settings.appSettings.appLockEnabled
-        if (lockRequired && canAuthenticateDevice() && !unlocked && !promptActive) {
+        lockDeviceMissingSecurity = lockRequired && !canAuthenticateDevice()
+        if (!lockRequired || unlocked) {
+            consumePendingDeepLink()
+            viewModel.onActivityStarted()
+        } else if (canAuthenticateDevice() && !promptActive) {
             promptUnlock()
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        viewModel.handleIncomingPairingUri(intent.dataString)
+        setIntent(intent)
+        pendingDeepLinkUri = intent.dataString
+        if (unlocked || !viewModel.state.value.settings.appSettings.appLockEnabled) {
+            consumePendingDeepLink()
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        viewModel.refreshPermissions()
+        val lockRequired = viewModel.state.value.settings.appSettings.appLockEnabled
+        lockDeviceMissingSecurity = lockRequired && !canAuthenticateDevice()
+        if (!lockRequired || unlocked) {
+            viewModel.refreshPermissions()
+        }
     }
 
     override fun onStop() {
-        viewModel.onActivityStopped()
-        if (viewModel.state.value.settings.appSettings.appLockEnabled) {
-            unlocked = false
+        if (!isChangingConfigurations) {
+            viewModel.onActivityStopped()
+            if (viewModel.state.value.settings.appSettings.appLockEnabled) {
+                unlocked = false
+            }
         }
         super.onStop()
     }
@@ -153,9 +218,10 @@ class MainActivity : FragmentActivity() {
     private fun promptUnlock() {
         if (promptActive) return
         if (!canAuthenticateDevice()) {
-            unlocked = true
+            lockDeviceMissingSecurity = true
             return
         }
+        lockDeviceMissingSecurity = false
         promptActive = true
         val prompt = BiometricPrompt(
             this,
@@ -188,6 +254,14 @@ class MainActivity : FragmentActivity() {
             infoBuilder.setDeviceCredentialAllowed(true)
         }
 
-        prompt.authenticate(infoBuilder.build())
+        runCatching {
+            prompt.authenticate(infoBuilder.build())
+        }.onFailure {
+            promptActive = false
+        }
+    }
+
+    private companion object {
+        const val KEY_UNLOCKED = "app_unlocked"
     }
 }

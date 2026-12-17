@@ -20,6 +20,14 @@ data class PartnerStateEntity(
     val speedMps: Float = 0f,
     val bearingDeg: Float = 0f,
     val activityState: String = "STILL",
+    val lastLocationUtcMs: Long = 0L,
+    val moodEmoji: String? = null,
+    val moodText: String? = null,
+    val moodUpdatedAtUtcMs: Long = 0L,
+    val moodExpiresAtUtcMs: Long = 0L,
+    val currentPlaceId: String? = null,
+    val currentPlaceName: String? = null,
+    val currentPlaceEmoji: String? = null,
 )
 
 @Entity(tableName = "outbox_queue")
@@ -92,4 +100,16 @@ data class HistorySyncStateEntity(
     val ackedByPartnerUpToTsMs: Long = 0L,
     val partnerLastSyncedTsMs: Long = 0L,
     val lastPrunedAtMs: Long = 0L,
+)
+
+@Entity(tableName = "shared_places")
+data class SharedPlaceEntity(
+    @PrimaryKey val placeId: String,
+    val name: String,
+    val emoji: String,
+    val lat: Double,
+    val lng: Double,
+    val radiusMeters: Float,
+    val updatedAtUtcMs: Long,
+    val isDeleted: Boolean = false,
 )

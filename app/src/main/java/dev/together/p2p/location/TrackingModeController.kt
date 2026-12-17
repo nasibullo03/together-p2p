@@ -85,7 +85,7 @@ class TrackingModeController(
         activityState = ActivityState.STILL,
         timestampUtcMs = nowUtcMs,
         isPaused = true,
-        protocolCaps = PeerMessage.CAP_V2_FEATURES,
+        protocolCaps = PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC,
     )
 
     private fun evaluateLocked(nowUtcMs: Long): TrackingDecision {

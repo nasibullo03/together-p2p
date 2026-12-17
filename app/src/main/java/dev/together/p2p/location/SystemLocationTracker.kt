@@ -59,7 +59,14 @@ class SystemLocationTracker(
 
         @Deprecated("Deprecated in Android API")
         override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
-        override fun onProviderEnabled(provider: String) = Unit
+        override fun onProviderEnabled(provider: String) {
+            if (listening && activeIntervalMs > 0L && activeDistanceM >= 0f) {
+                val interval = activeIntervalMs
+                val dist = activeDistanceM
+                listening = false
+                start(interval, dist)
+            }
+        }
         override fun onProviderDisabled(provider: String) = Unit
     }
 
@@ -114,12 +121,15 @@ class SystemLocationTracker(
         }
         val fallback = providers.firstOrNull { it != primary }
 
-        requestSingleFromProvider(primary, cancelSignal) { loc ->
+        val perProviderSignals = mutableListOf<CancellationSignal>()
+        val primarySignal = CancellationSignal().also { perProviderSignals += it }
+        requestSingleFromProvider(primary, primarySignal) { loc ->
             lastReportedLocation = loc
             onFix(loc)
         }
         if (fallback != null) {
-            requestSingleFromProvider(fallback, cancelSignal) { loc ->
+            val fallbackSignal = CancellationSignal().also { perProviderSignals += it }
+            requestSingleFromProvider(fallback, fallbackSignal) { loc ->
                 val current = lastReportedLocation
                 val recentGps = current != null &&
                     current.provider == LocationManager.GPS_PROVIDER &&
@@ -129,6 +139,9 @@ class SystemLocationTracker(
                     onFix(loc)
                 }
             }
+        }
+        cancelSignal.setOnCancelListener {
+            perProviderSignals.forEach { it.cancel() }
         }
     }
 

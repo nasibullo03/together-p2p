@@ -15,15 +15,17 @@ class OutboxRepository(
         createdAtMs: Long = System.currentTimeMillis(),
         ttlMs: Long = DEFAULT_LOCATION_TTL_MS,
     ) {
-        outboxDao.deleteByKind(KIND_LOCATION)
-        outboxDao.insert(
-            OutboxEntity(
-                seqId = packet.seqId,
-                kind = KIND_LOCATION,
-                payloadBytes = PeerMessage.encode(packet),
-                createdAtMs = createdAtMs,
-                expiresAtMs = createdAtMs + ttlMs,
-            )
+        outboxDao.replaceByKind(
+            KIND_LOCATION,
+            listOf(
+                OutboxEntity(
+                    seqId = packet.seqId,
+                    kind = KIND_LOCATION,
+                    payloadBytes = PeerMessage.encode(packet),
+                    createdAtMs = createdAtMs,
+                    expiresAtMs = createdAtMs + ttlMs,
+                )
+            ),
         )
     }
 
@@ -64,18 +66,54 @@ class OutboxRepository(
         createdAtMs: Long = System.currentTimeMillis(),
         ttlMs: Long = DEFAULT_PROFILE_TTL_MS,
     ) {
-        outboxDao.deleteByKind(KIND_PROFILE)
-        packets.forEach { packet ->
-            outboxDao.insert(
+        val entities = packets.map { packet ->
+            OutboxEntity(
+                seqId = packet.seqId,
+                kind = KIND_PROFILE,
+                payloadBytes = PeerMessage.encode(packet),
+                createdAtMs = createdAtMs,
+                expiresAtMs = createdAtMs + ttlMs,
+            )
+        }
+        outboxDao.replaceByKind(KIND_PROFILE, entities)
+    }
+
+    suspend fun replaceMoodNote(
+        packet: PeerMessage.MoodNotePacket,
+        createdAtMs: Long = System.currentTimeMillis(),
+        ttlMs: Long = DEFAULT_MOOD_TTL_MS,
+    ) {
+        outboxDao.replaceByKind(
+            KIND_MOOD,
+            listOf(
                 OutboxEntity(
                     seqId = packet.seqId,
-                    kind = KIND_PROFILE,
+                    kind = KIND_MOOD,
                     payloadBytes = PeerMessage.encode(packet),
                     createdAtMs = createdAtMs,
                     expiresAtMs = createdAtMs + ttlMs,
                 )
-            )
-        }
+            ),
+        )
+    }
+
+    suspend fun replaceSharedPlacesSync(
+        packet: PeerMessage.SharedPlaceSyncPacket,
+        createdAtMs: Long = System.currentTimeMillis(),
+        ttlMs: Long = DEFAULT_PLACES_TTL_MS,
+    ) {
+        outboxDao.replaceByKind(
+            KIND_PLACES,
+            listOf(
+                OutboxEntity(
+                    seqId = packet.seqId,
+                    kind = KIND_PLACES,
+                    payloadBytes = PeerMessage.encode(packet),
+                    createdAtMs = createdAtMs,
+                    expiresAtMs = createdAtMs + ttlMs,
+                )
+            ),
+        )
     }
 
     suspend fun pendingMessages(nowUtcMs: Long = System.currentTimeMillis()): List<QueuedMessage> =
@@ -95,8 +133,12 @@ class OutboxRepository(
         const val KIND_LOCATION = "LOCATION"
         const val KIND_PULSE = "PULSE"
         const val KIND_PROFILE = "PROFILE"
+        const val KIND_MOOD = "MOOD"
+        const val KIND_PLACES = "PLACES"
         const val DEFAULT_LOCATION_TTL_MS = 12L * 3600L * 1000L
         const val DEFAULT_PULSE_TTL_MS = 6L * 3600L * 1000L
         const val DEFAULT_PROFILE_TTL_MS = 24L * 3600L * 1000L
+        const val DEFAULT_MOOD_TTL_MS = 24L * 3600L * 1000L
+        const val DEFAULT_PLACES_TTL_MS = 72L * 3600L * 1000L
     }
 }

@@ -122,7 +122,7 @@ class LocationAndHistoryTest {
 
         val migrated = Room.databaseBuilder(ctx, AppDatabase::class.java, dbName)
             .allowMainThreadQueries()
-            .addMigrations(AppDatabase.MIGRATION_1_2)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4)
             .build()
 
         try {
@@ -130,6 +130,7 @@ class LocationAndHistoryTest {
             assertNotNull(partner)
             assertEquals("Anya", partner!!.displayName)
             assertEquals("STILL", partner.activityState)
+            assertEquals(0L, partner.lastLocationUtcMs)
 
             // Offline movement history records thinned points while disconnected, then builds sync batch
             val recorder = MovementHistoryRecorder(

@@ -17,7 +17,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -25,6 +24,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -128,16 +128,6 @@ fun PermissionsScreen(
                 )
             }
 
-            PermissionItemCard(
-                title = "4. Датчик движения (экономия батареи)",
-                description = "Позволяет снижать частоту опроса GPS на месте для экономии заряда (Tor при этом остаётся на связи) и мгновенно просыпаться при движении.",
-                granted = permissions.activityRecognition,
-                buttonText = "Разрешить распознавание движения",
-                onActionClick = {
-                    singlePermissionLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION)
-                },
-            )
-
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -152,7 +142,7 @@ fun PermissionsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "5. Питание и автозапуск (${oemGuide.manufacturerLabel})",
+                            text = "4. Питание и автозапуск (${oemGuide.manufacturerLabel})",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.weight(1f),
@@ -251,15 +241,28 @@ private fun PermissionItemCard(
 
 @Composable
 private fun StatusChip(granted: Boolean) {
-    AssistChip(
-        onClick = {},
-        label = { Text(if (granted) "Выдано" else "Нужно") },
-        leadingIcon = {
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = if (granted) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            MaterialTheme.colorScheme.errorContainer
+        },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
             Icon(
                 imageVector = if (granted) Icons.Outlined.CheckCircle else Icons.Outlined.WarningAmber,
                 contentDescription = null,
                 tint = if (granted) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
             )
-        },
-    )
+            Text(
+                text = if (granted) "Выдано" else "Нужно",
+                style = MaterialTheme.typography.labelMedium,
+            )
+        }
+    }
 }

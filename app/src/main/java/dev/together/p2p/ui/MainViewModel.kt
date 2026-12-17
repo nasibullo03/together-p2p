@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import dev.together.p2p.BuildConfig
 import dev.together.p2p.TogetherApp
 import dev.together.p2p.location.LocationForegroundService
+import dev.together.p2p.location.SharedPlaceMonitor
 import dev.together.p2p.location.TrackingMode
 import dev.together.p2p.map.HistoryOwnerFilter
 import dev.together.p2p.permissions.OemAutostartNavigator
@@ -19,8 +20,10 @@ import dev.together.p2p.protocol.PulseType
 import dev.together.p2p.storage.AppSettings
 import dev.together.p2p.storage.AvatarProcessor
 import dev.together.p2p.storage.HistoryOwner
+import dev.together.p2p.storage.SharedPlaceEntity
 import dev.together.p2p.updater.GitHubReleaseInfo
 import dev.together.p2p.updater.UpdateState
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -81,6 +84,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            container.observeSharedPlaces().collect { places ->
+                coordinator.setSharedPlaces(places)
+            }
+        }
+
+        viewModelScope.launch {
+            channelManager.partnerProtocolCaps.collect { caps ->
+                coordinator.updatePartnerSupportsV3((caps and PeerMessage.CAP_V3_ROMANTIC) != 0)
+            }
+        }
+
+        viewModelScope.launch {
             container.incomingPulses.collect { pulse ->
                 val partnerName = coordinator.state.value.partnerState?.displayName
                     ?.ifBlank { "Партнёр" } ?: "Партнёр"
@@ -88,6 +103,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     PulseType.MISS_YOU -> "❤️ $partnerName скучает по вам!"
                     PulseType.WAVE -> "👋 $partnerName машет вам!"
                     PulseType.WHERE_ARE_YOU -> "📍 $partnerName спрашивает, как вы!"
+                    PulseType.HUG -> "🫂 $partnerName обнимает вас!"
+                    PulseType.THINKING_OF_YOU -> "✨ $partnerName думает о вас!"
+                    PulseType.GOOD_NIGHT -> "🌙 $partnerName желает спокойной ночи!"
                     PulseType.PING_NOW -> null
                 }
                 if (text != null) {
@@ -138,10 +156,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.collect {}
         }
 
-        viewModelScope.launch(Dispatchers.IO) {
-            channelManager.peerConnected.collect { connected ->
-                if (connected) {
-                    syncCurrentProfileToPartner()
+        viewModelScope.launch {
+            prefsStore.settingsFlow.collect { external ->
+                if (external != coordinator.state.value.settings.appSettings) {
+                    coordinator.syncExternalSettings(external)
                 }
             }
         }
@@ -237,6 +255,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Only stop location tracking in UI if not actively paired in foreground service
         if (st.pairingStep != PairingStep.PAIRED || st.settings.appSettings.isInvisiblePaused) {
             locationEngine.stopTracking()
+        } else {
+            val ctx = getApplication<Application>()
+            runCatching {
+                ctx.startService(
+                    Intent(ctx, LocationForegroundService::class.java).apply {
+                        action = LocationForegroundService.ACTION_RESTORE_PROFILE
+                    }
+                )
+            }
         }
     }
 
@@ -258,8 +285,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun handleAvatarPicked(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             val ctx = getApplication<Application>()
-            val raw = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@launch
-            val processed = AvatarProcessor.processToWebpCleanExif(raw)
+            val readResult = runCatching {
+                val maxBytes = 12 * 1024 * 1024
+                ctx.contentResolver.openInputStream(uri)?.use { input ->
+                    val buf = ByteArray(16_384)
+                    val out = java.io.ByteArrayOutputStream()
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        if (out.size() + n > maxBytes) {
+                            error("Файл слишком большой (максимум 12 МБ)")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                } ?: error("Не удалось открыть выбранное изображение")
+            }
+            if (readResult.isFailure) {
+                coordinator.showStatusBanner(readResult.exceptionOrNull()?.localizedMessage ?: "Ошибка чтения изображения")
+                return@launch
+            }
+            val raw = readResult.getOrThrow()
+            val processed = runCatching { AvatarProcessor.processToWebpCleanExif(raw) }.getOrElse { err ->
+                coordinator.showStatusBanner(err.localizedMessage ?: "Не удалось обработать изображение")
+                return@launch
+            }
             val dest = File(ctx.filesDir, "self_avatar.webp")
             dest.writeBytes(processed.bytes)
             coordinator.saveProfile(
@@ -268,6 +318,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 avatarPath = dest.absolutePath,
             )
             sendProfileToPartner(processed.bytes, processed.sha256Hex)
+        }
+    }
+
+    fun removeSelfAvatar() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = getApplication<Application>()
+            runCatching { File(ctx.filesDir, "self_avatar.webp").delete() }
+            coordinator.saveProfile(
+                name = coordinator.state.value.profile.displayName,
+                avatarSha256 = null,
+                avatarPath = null,
+                clearAvatar = true,
+            )
+            sendProfileToPartner(ByteArray(0), null)
         }
     }
 
@@ -288,7 +352,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun sendProfileToPartner(avatarBytes: ByteArray, sha256: String?) {
         val name = coordinator.state.value.profile.displayName
-        val chunkSize = 16_384
+        val chunkSize = 12_288
         val packets = if (avatarBytes.isEmpty()) {
             listOf(
                 PeerMessage.ProfilePacket(
@@ -298,7 +362,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     chunkIndex = 0,
                     totalChunks = 1,
                     avatarChunk = ByteArray(0),
-                    protocolCaps = PeerMessage.CAP_V2_FEATURES,
+                    protocolCaps = PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC,
                 ),
             )
         } else {
@@ -313,7 +377,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     chunkIndex = i,
                     totalChunks = total,
                     avatarChunk = avatarBytes.copyOfRange(start, end),
-                    protocolCaps = PeerMessage.CAP_V2_FEATURES,
+                    protocolCaps = PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC,
                 )
             }
         }
@@ -322,6 +386,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun pingPartner() {
         viewModelScope.launch(Dispatchers.IO) {
+            val isPaused = coordinator.state.value.settings.appSettings.isInvisiblePaused
+            if (isPaused) {
+                coordinator.onPingPartnerClicked(
+                    isPeerConnected = false,
+                    sendNow = { channelManager.sendOrQueue(it) },
+                )
+                coordinator.showStatusBanner("Невидимка активна: запрос в очереди до выхода из паузы")
+                return@launch
+            }
             channelManager.forceDialNow()
             channelManager.probePartnerPresenceNow()
             coordinator.onPingPartnerClicked(
@@ -334,6 +407,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendPulse(pulseType: PulseType) {
         viewModelScope.launch(Dispatchers.IO) {
+            val isPaused = coordinator.state.value.settings.appSettings.isInvisiblePaused
+            if (isPaused) {
+                coordinator.onPulseClicked(
+                    isPeerConnected = false,
+                    pulseType = pulseType,
+                    sendDirect = { channelManager.sendOrQueue(it) },
+                )
+                coordinator.showStatusBanner("Невидимка активна: сигнал в очереди до выхода из паузы")
+                return@launch
+            }
             channelManager.forceDialNow()
             coordinator.onPulseClicked(
                 isPeerConnected = channelManager.peerConnected.value || coordinator.state.value.peerConnected,
@@ -346,9 +429,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun probePartnerPresenceNow() {
         viewModelScope.launch(Dispatchers.IO) {
+            val isPaused = coordinator.state.value.settings.appSettings.isInvisiblePaused
+            if (isPaused) {
+                coordinator.showStatusBanner("В режиме невидимки соединение приостановлено")
+                return@launch
+            }
             channelManager.forceDialNow()
             val ok = channelManager.probePartnerPresenceNow()
-            if (!ok && !coordinator.state.value.peerConnected) {
+            if (ok) {
+                val rtt = coordinator.state.value.presenceRttMs?.let { " · $it мс" }.orEmpty()
+                coordinator.showStatusBanner("Связь с партнёром активна$rtt")
+            } else if (!coordinator.state.value.peerConnected) {
                 coordinator.onPingPartnerClicked(
                     isPeerConnected = false,
                     sendNow = { channelManager.sendOrQueue(it) },
@@ -359,6 +450,95 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissLoveBanner() {
         coordinator.updateIncomingLoveBanner(null)
+    }
+
+    fun updateSelfMoodNote(emoji: String, text: String, ttlHours: Int = 8) {
+        coordinator.updateSelfMoodNote(emoji, text, ttlHours)
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!coordinator.state.value.settings.appSettings.isInvisiblePaused) {
+                channelManager.forceDialNow()
+            }
+            container.syncSelfMoodNoteNow()
+            if (coordinator.state.value.settings.appSettings.selfMoodText.isNotBlank()) {
+                val hint = if (coordinator.state.value.partnerSupportsV3 || !coordinator.state.value.peerConnected) {
+                    "Настроение сохранено и будет передано партнёру"
+                } else {
+                    "Сохранено (партнёру нужно обновиться до v1.5.0)"
+                }
+                coordinator.showStatusBanner(hint)
+            }
+        }
+    }
+
+    fun clearSelfMoodNote() {
+        coordinator.clearSelfMoodNote()
+        viewModelScope.launch(Dispatchers.IO) {
+            container.syncSelfMoodNoteNow()
+        }
+    }
+
+    fun saveSharedPlace(
+        name: String,
+        emoji: String,
+        lat: Double,
+        lng: Double,
+        radiusMeters: Float = 120f,
+    ) {
+        val cleanName = name.trim().take(32).ifBlank { "Наше место" }
+        val cleanEmoji = emoji.trim().take(8).ifBlank { "❤️" }
+        val now = System.currentTimeMillis()
+        val entity = SharedPlaceEntity(
+            placeId = UUID.randomUUID().toString(),
+            name = cleanName,
+            emoji = cleanEmoji,
+            lat = lat,
+            lng = lng,
+            radiusMeters = radiusMeters.coerceIn(50f, 500f),
+            updatedAtUtcMs = now,
+            isDeleted = false,
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            container.sharedPlaceDao().upsertAll(listOf(entity))
+            val partner = container.partnerDao().getPartnerState()
+            if (partner?.lat != null && partner.lng != null) {
+                val eval = SharedPlaceMonitor.evaluatePartnerPlace(
+                    lat = partner.lat,
+                    lng = partner.lng,
+                    isPaused = partner.isPaused,
+                    places = container.sharedPlaceDao().listActiveOnce(),
+                    previousPlaceId = partner.currentPlaceId,
+                )
+                container.partnerDao().upsert(
+                    partner.copy(
+                        currentPlaceId = eval.currentPlace?.placeId,
+                        currentPlaceName = eval.currentPlace?.name,
+                        currentPlaceEmoji = eval.currentPlace?.emoji,
+                    )
+                )
+            }
+            if (!coordinator.state.value.settings.appSettings.isInvisiblePaused) {
+                channelManager.forceDialNow()
+            }
+            container.syncSharedPlacesNow()
+            coordinator.showStatusBanner("Место «$cleanName» добавлено $cleanEmoji")
+        }
+    }
+
+    fun deleteSharedPlace(placeId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.sharedPlaceDao().softDelete(placeId, System.currentTimeMillis())
+            val partner = container.partnerDao().getPartnerState()
+            if (partner != null && partner.currentPlaceId == placeId) {
+                container.partnerDao().upsert(
+                    partner.copy(currentPlaceId = null, currentPlaceName = null, currentPlaceEmoji = null)
+                )
+            }
+            container.syncSharedPlacesNow()
+        }
+    }
+
+    fun setRelationshipStartDate(epochDay: Long?) {
+        coordinator.setRelationshipStartDate(epochDay)
     }
 
     fun setTrackingMode(mode: TrackingMode) {
@@ -460,6 +640,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             torManager.rotateExitCircuit()
             coordinator.updateTorTileBlockedBanner(null)
+            coordinator.incrementTileReloadTrigger()
         }
     }
 
@@ -474,19 +655,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 coordinator.requestOverwriteWithUri(rawUri)
             } else {
                 coordinator.importPartnerCode(rawUri)
+                val err = coordinator.state.value.pairingError
+                if (err == null) {
+                    coordinator.showStatusBanner("Код партнёра загружен — завершите связывание на экране пары")
+                } else {
+                    coordinator.showStatusBanner(err)
+                }
             }
         }
     }
 
+    fun confirmSasMatchAndStart() {
+        coordinator.confirmSasMatch()
+        container.notifyPairOrDatabaseReady()
+        startPeerAndTrackingIfReady()
+    }
+
+    fun confirmOverwritePairingAndStop() {
+        val ctx = getApplication<Application>()
+        runCatching { ctx.stopService(LocationForegroundService.startIntent(ctx)) }
+        container.wakeScheduler.cancel()
+        channelManager.stopAll()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                container.partnerDao().clear()
+                container.outboxRepository().let { container.database.outboxDao().clear() }
+                container.movementHistoryRecorder().wipeAllHistory()
+                File(ctx.filesDir, "partner_avatar.webp").delete()
+            }
+        }
+        coordinator.confirmOverwritePairing()
+    }
+
     fun resetPairingAndRestartTor() {
+        val ctx = getApplication<Application>()
+        runCatching { ctx.stopService(LocationForegroundService.startIntent(ctx)) }
+        container.wakeScheduler.cancel()
+        channelManager.stopAll()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                container.partnerDao().clear()
+                container.database.outboxDao().clear()
+                container.movementHistoryRecorder().wipeAllHistory()
+                File(ctx.filesDir, "partner_avatar.webp").delete()
+            }
+        }
         coordinator.resetPairing()
-        container.torManager.stop()
     }
 
     fun wipeAllData() {
         viewModelScope.launch {
             val ctx = getApplication<Application>()
             runCatching { ctx.stopService(LocationForegroundService.startIntent(ctx)) }
+            kotlinx.coroutines.delay(150L)
             withContext(Dispatchers.IO) {
                 container.wipeAllData()
                 coordinator.resetAfterWipe()

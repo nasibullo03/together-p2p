@@ -1,0 +1,1 @@
+-keep class dev.together.p2p.updater.** { *; }

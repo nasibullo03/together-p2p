@@ -27,6 +27,25 @@ object OemAutostartNavigator {
     fun buildAutostartGuide(manufacturer: String = Build.MANUFACTURER): OemAutostartGuide {
         val upper = manufacturer.uppercase()
         return when {
+            upper.contains("HUAWEI") || upper.contains("HONOR") -> OemAutostartGuide(
+                manufacturerLabel = "Huawei / Honor",
+                stepsText = "Настройки → Батарея → Запуск приложений → переключите Together P2P на «Управление вручную» (разрешите Автозапуск, Косвенный запуск и Работа в фоне).",
+                candidateIntents = listOf(
+                    componentIntent("com.hihonor.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+                    componentIntent("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+                    componentIntent("com.huawei.systemmanager", "com.huawei.systemmanager.optimize.process.ProtectActivity"),
+                ),
+            )
+            upper.contains("OPPO") || upper.contains("REALME") || upper.contains("ONEPLUS") -> OemAutostartGuide(
+                manufacturerLabel = "OPPO / Realme / OnePlus",
+                stepsText = "Настройки → Управление приложениями → Together P2P → Использование батареи → «Разрешить работу в фоне» и «Разрешить автозапуск».",
+                candidateIntents = listOf(
+                    componentIntent("com.oplus.battery", "com.oplus.powermanager.fuelgaue.PowerControlActivity"),
+                    componentIntent("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
+                    componentIntent("com.oplus.safecenter", "com.oplus.safecenter.permission.startup.StartupAppListActivity"),
+                    componentIntent("com.coloros.oppoguardelf", "com.coloros.powermanager.fuelgaue.PowerUsageModelActivity"),
+                ),
+            )
             upper.contains("INFINIX") || upper.contains("TECNO") || upper.contains("ITEL") || upper.contains("TRANSSION") -> OemAutostartGuide(
                 manufacturerLabel = "Infinix / Tecno (XOS / HiOS)",
                 stepsText = "1. Откройте Phone Master → Управление приложениями → Автозапуск и включите Together P2P.\n" +
@@ -36,7 +55,6 @@ object OemAutostartNavigator {
                     componentIntent("com.transsion.phonemaster", "com.transsion.phonemaster.AutoStartManagementActivity"),
                     componentIntent("com.mediatek.duraspeed", "com.mediatek.duraspeed.MainActivity"),
                     componentIntent("com.transsion.batterylab", "com.transsion.batterylab.BatteryActivity"),
-                    batterySettingsIntent(),
                 ),
             )
             upper.contains("XIAOMI") || upper.contains("REDMI") || upper.contains("POCO") -> OemAutostartGuide(
@@ -46,42 +64,27 @@ object OemAutostartNavigator {
                 candidateIntents = listOf(
                     componentIntent("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
                     componentIntent("com.miui.powerkeeper", "com.miui.powerkeeper.ui.hiddenappsconfig.HiddenAppsContainerManagementActivity"),
-                    batterySettingsIntent(),
                 ),
             )
             upper.contains("SAMSUNG") -> OemAutostartGuide(
                 manufacturerLabel = "Samsung (OneUI)",
                 stepsText = "1. Настройки → Приложения → Together P2P → Батарея → «Неограниченно».\n" +
                     "2. Добавьте приложение в «Непереводимые в режим сна».",
-                candidateIntents = listOf(batterySettingsIntent()),
-            )
-            upper.contains("HUAWEI") || upper.contains("HONOR") -> OemAutostartGuide(
-                manufacturerLabel = "Huawei / Honor",
-                stepsText = "Настройки → Батарея → Запуск приложений → переключите Together P2P на «Управление вручную» (разрешите Автозапуск, Косвенный запуск и Работа в фоне).",
                 candidateIntents = listOf(
-                    componentIntent("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
-                    batterySettingsIntent(),
-                ),
-            )
-            upper.contains("OPPO") || upper.contains("REALME") || upper.contains("ONEPLUS") -> OemAutostartGuide(
-                manufacturerLabel = "OPPO / Realme / OnePlus",
-                stepsText = "Настройки → Управление приложениями → Together P2P → Использование батареи → «Разрешить работу в фоне» и «Разрешить автозапуск».",
-                candidateIntents = listOf(
-                    componentIntent("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
-                    batterySettingsIntent(),
+                    componentIntent("com.samsung.android.lool", "com.samsung.android.sm.battery.ui.BatteryActivity"),
                 ),
             )
             else -> OemAutostartGuide(
                 manufacturerLabel = manufacturer,
                 stepsText = "Откройте Настройки → Батарея / Оптимизация батареи и выберите «Без ограничений» для Together P2P.",
-                candidateIntents = listOf(batterySettingsIntent()),
+                candidateIntents = emptyList(),
             )
         }
     }
 
     fun launchBestSettingsScreen(context: Context): Boolean {
         val guide = buildAutostartGuide()
-        for (candidate in guide.candidateIntents + appDetailsIntent(context.packageName)) {
+        for (candidate in guide.candidateIntents + listOf(appDetailsIntent(context.packageName), batterySettingsIntent())) {
             val launched = runCatching {
                 context.startActivity(candidate)
                 true

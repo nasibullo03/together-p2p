@@ -10,8 +10,9 @@ class PluggableTransportController(
     private val context: Context,
 ) {
     private var controller: Controller? = null
-    private val activeTransports = mutableSetOf<String>()
+    private val activeTransports = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
+    @Synchronized
     fun startTransport(transportName: String): Pair<String, Int>? {
         val stateDir = File(context.filesDir, "pt_state").apply { mkdirs() }
         val ctrl = controller ?: IPtProxy.newController(
@@ -35,12 +36,19 @@ class PluggableTransportController(
 
         if (transportName !in activeTransports) {
             ctrl.start(transportName, "")
-            activeTransports += transportName
         }
         val port = ctrl.port(transportName).toInt()
-        return normalizeHostPort(ctrl.localAddress(transportName), port)
+        val resolved = normalizeHostPort(ctrl.localAddress(transportName), port)
+        if (resolved != null) {
+            activeTransports += transportName
+        } else {
+            runCatching { ctrl.stop(transportName) }
+            activeTransports.remove(transportName)
+        }
+        return resolved
     }
 
+    @Synchronized
     fun stopAll() {
         val ctrl = controller ?: return
         activeTransports.toList().forEach { name ->

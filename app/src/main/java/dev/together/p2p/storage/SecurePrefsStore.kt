@@ -4,6 +4,9 @@ import android.content.Context
 import dev.together.p2p.crypto.ClientAuthKeyPair
 import dev.together.p2p.crypto.IdentityKeys
 import dev.together.p2p.crypto.MasterCipher
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -88,6 +91,12 @@ data class AppSettings(
     val historyRetentionHours: Int = 168,
     val historyShareWithPartner: Boolean = true,
     val themeMode: String = "SYSTEM",
+    val relationshipStartEpochDay: Long? = null,
+    val selfMoodEmoji: String = "",
+    val selfMoodText: String = "",
+    val selfMoodUpdatedAtUtcMs: Long = 0L,
+    val selfMoodExpiresAtUtcMs: Long = 0L,
+    val placeArrivalNotificationsEnabled: Boolean = true,
 )
 
 @Serializable
@@ -119,15 +128,21 @@ class SecurePrefsStore(
     private val json = Json { ignoreUnknownKeys = true }
     private val lock = Any()
     private val vaultFile: File get() = File(context.filesDir, fileName)
+    private val _settingsFlow by lazy { MutableStateFlow(loadSettings()) }
+    val settingsFlow: StateFlow<AppSettings> get() = _settingsFlow.asStateFlow()
 
     private fun readVault(): SecureVaultState = synchronized(lock) {
         if (!vaultFile.exists()) return SecureVaultState()
-        val encrypted = vaultFile.readBytes()
-        val plain = masterCipher.decrypt(encrypted)
-        return try {
-            json.decodeFromString<SecureVaultState>(plain.toString(Charsets.UTF_8))
-        } finally {
-            plain.fill(0)
+        return runCatching {
+            val encrypted = vaultFile.readBytes()
+            val plain = masterCipher.decrypt(encrypted)
+            try {
+                json.decodeFromString<SecureVaultState>(plain.toString(Charsets.UTF_8))
+            } finally {
+                plain.fill(0)
+            }
+        }.getOrElse {
+            SecureVaultState()
         }
     }
 
@@ -143,7 +158,7 @@ class SecurePrefsStore(
         }
     }
 
-    fun saveIdentityKeys(identity: IdentityKeys, clientAuth: ClientAuthKeyPair) {
+    fun saveIdentityKeys(identity: IdentityKeys, clientAuth: ClientAuthKeyPair) = synchronized(lock) {
         val enc = Base64.getEncoder()
         val payload = StoredIdentityPayload(
             edSeedB64 = enc.encodeToString(identity.ed25519PrivateSeed),
@@ -210,6 +225,7 @@ class SecurePrefsStore(
 
     fun saveSettings(settings: AppSettings) = synchronized(lock) {
         writeVault(readVault().copy(settings = settings))
+        _settingsFlow.value = settings
     }
 
     fun loadSettings(): AppSettings = readVault().settings
@@ -269,8 +285,11 @@ class SecurePrefsStore(
             File(appContext.filesDir, "hs_v3").deleteRecursively()
             File(appContext.filesDir, "hs_client_auth").deleteRecursively()
             File(appContext.filesDir, "pt_state").deleteRecursively()
+            File(appContext.filesDir, "mbgl-offline.db").delete()
+            appContext.cacheDir.listFiles()?.forEach { runCatching { it.deleteRecursively() } }
             runCatching { appContext.getDir("TorService", Context.MODE_PRIVATE).deleteRecursively() }
             runCatching { masterCipher.deleteKey() }
+            _settingsFlow.value = AppSettings()
         }
     }
 

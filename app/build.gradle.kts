@@ -37,8 +37,8 @@ android {
         applicationId = "dev.together.p2p"
         minSdk = 29
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.4.0"
+        versionCode = 7
+        versionName = "1.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("boolean", "ENABLE_GOOGLE_MAPS", enableGoogleMaps.toString())
@@ -51,6 +51,7 @@ android {
         create("github") {
             dimension = "distribution"
             buildConfigField("boolean", "ENABLE_SELF_UPDATE", "true")
+            proguardFile("src/github/proguard-updater.pro")
         }
         create("play") {
             dimension = "distribution"

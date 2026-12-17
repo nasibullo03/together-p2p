@@ -6,7 +6,6 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
-    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -70,6 +69,22 @@
         <receiver
             android:name=".tor.DozeKeepaliveReceiver"
             android:exported="false" />
+
+        <receiver
+            android:name=".location.PulseReplyReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".widget.TogetherWidgetProvider"
+            android:exported="true"
+            android:label="Together — Рядом">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/together_widget_info" />
+        </receiver>
 
     </application>
 </manifest>

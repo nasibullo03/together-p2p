@@ -51,6 +51,7 @@ class LocationForegroundService : Service() {
 
     private val controller = TrackingModeController()
     private var dutyLoopJob: Job? = null
+    private var pauseJob: Job? = null
     private var removeLocationListener: (() -> Unit)? = null
     private var startedActive = false
 
@@ -81,9 +82,18 @@ class LocationForegroundService : Service() {
 
         peerChannelManager.onPingNowReceived = {
             scope.launch {
-                WakeScheduler.withBoundedWakeLock(this@LocationForegroundService, "PingNow", 12_000L) {
-                    locationEngine.requestFreshFix { fresh ->
-                        scope.launch { publishSmoothedFix(fresh, force = true) }
+                val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                val wl = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "TogetherP2P:PingNow")?.apply {
+                    setReferenceCounted(false)
+                    runCatching { acquire(12_000L) }
+                }
+                locationEngine.requestFreshFix(notifyListeners = false) { fresh ->
+                    scope.launch {
+                        try {
+                            publishSmoothedFix(fresh, force = true)
+                        } finally {
+                            if (wl?.isHeld == true) runCatching { wl.release() }
+                        }
                     }
                 }
             }
@@ -102,7 +112,7 @@ class LocationForegroundService : Service() {
         motionDetector = MotionDetector(this) {
             controller.onSignificantMotion(System.currentTimeMillis())
             applyCurrentPollProfile()
-            locationEngine.requestFreshFix { fresh ->
+            locationEngine.requestFreshFix(notifyListeners = false) { fresh ->
                 scope.launch { publishSmoothedFix(fresh, force = true) }
             }
         }
@@ -114,24 +124,39 @@ class LocationForegroundService : Service() {
         val action = intent?.action ?: ACTION_START
         when (action) {
             ACTION_PAUSE -> {
+                if (!startedActive && !startForegroundLocation()) {
+                    return START_NOT_STICKY
+                }
                 handlePause()
                 return START_NOT_STICKY
             }
+            ACTION_RESTORE_PROFILE -> {
+                lastAppliedIntervalMs = -1L
+                lastAppliedDistanceM = -1f
+                if (startedActive) {
+                    applyCurrentPollProfile()
+                    return START_STICKY
+                }
+            }
             ACTION_LIVE -> {
-                ensureActiveRuntime()
+                if (!ensureActiveRuntime()) return START_NOT_STICKY
                 applyMode(TrackingMode.LIVE)
             }
             ACTION_BALANCED -> {
-                ensureActiveRuntime()
+                if (!ensureActiveRuntime()) return START_NOT_STICKY
                 applyMode(TrackingMode.BALANCED_BACKGROUND)
             }
             else -> {
                 val settings = prefsStore.loadSettings()
-                if (settings.isInvisiblePaused || prefsStore.loadPairConfig() == null) {
+                val pair = prefsStore.loadPairConfig()
+                if (settings.isInvisiblePaused || pair == null || !pair.sasVerified) {
+                    if (!startedActive && !startForegroundLocation()) {
+                        return START_NOT_STICKY
+                    }
                     handlePause()
                     return START_NOT_STICKY
                 }
-                ensureActiveRuntime()
+                if (!ensureActiveRuntime()) return START_NOT_STICKY
                 applyMode(if (settings.liveModeEnabled) TrackingMode.LIVE else TrackingMode.BALANCED_BACKGROUND)
             }
         }
@@ -141,7 +166,8 @@ class LocationForegroundService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         val settings = prefsStore.loadSettings()
-        if (!settings.isInvisiblePaused && prefsStore.loadPairConfig() != null) {
+        val pair = prefsStore.loadPairConfig()
+        if (settings.autostartEnabled && !settings.isInvisiblePaused && pair != null && pair.sasVerified) {
             wakeScheduler.scheduleKeepalive(60_000L)
             runCatching {
                 WorkManager.getInstance(applicationContext).enqueueUniqueWork(
@@ -153,9 +179,13 @@ class LocationForegroundService : Service() {
         }
     }
 
-    private fun ensureActiveRuntime() {
+    private fun ensureActiveRuntime(): Boolean {
+        pauseJob?.cancel()
+        pauseJob = null
         if (!startedActive) {
-            startForegroundLocation()
+            if (!startForegroundLocation()) {
+                return false
+            }
             motionDetector.start()
             peerChannelManager.startIfPaired()
             startedActive = true
@@ -168,16 +198,18 @@ class LocationForegroundService : Service() {
         if (dutyLoopJob?.isActive != true) {
             startDutyLoop()
         }
+        return true
     }
 
-    private fun startForegroundLocation() {
+    private fun startForegroundLocation(): Boolean =
         runCatching {
             startForeground(NOTIFICATION_ID, buildNotification())
-        }.onFailure { err ->
+            true
+        }.getOrElse { err ->
             Log.e(TAG, "Unable to enter foreground", err)
             stopSelf()
+            false
         }
-    }
 
     private fun applyMode(mode: TrackingMode) {
         val decision = controller.setMode(mode, System.currentTimeMillis())
@@ -228,13 +260,19 @@ class LocationForegroundService : Service() {
                     break
                 }
 
-                // Warm Always-On Tor: keep network awake and adjust GPS polling frequency only
-                torManager.wakeNetwork()
-                peerChannelManager.wakeFromDutyCycle()
+                // Warm Always-On Tor: keep network alive without resetting connected circuits
+                torManager.forceWakeActiveSignal()
+                val torSt = torManager.status.value
+                if (torSt == dev.together.p2p.tor.TorStatus.SLEEPING ||
+                    torSt == dev.together.p2p.tor.TorStatus.STOPPED ||
+                    torSt == dev.together.p2p.tor.TorStatus.ERROR
+                ) {
+                    torManager.wakeNetwork()
+                }
                 applyPollProfile(decision.locationPollIntervalMs, decision.minDistanceMeters)
 
                 if (now - lastPublishedAtMs >= decision.locationPollIntervalMs.coerceAtLeast(30_000L)) {
-                    locationEngine.requestFreshFix { fresh ->
+                    locationEngine.requestFreshFix(notifyListeners = false) { fresh ->
                         scope.launch { publishSmoothedFix(fresh, force = true) }
                     }
                     val fallback = locationEngine.latestFix.value ?: locationEngine.seedFromLastKnownIfEmpty()
@@ -256,7 +294,7 @@ class LocationForegroundService : Service() {
         if (existing != null) {
             publishSmoothedFix(existing, force = true)
         }
-        locationEngine.requestFreshFix { fresh ->
+        locationEngine.requestFreshFix(notifyListeners = false) { fresh ->
             scope.launch { publishSmoothedFix(fresh, force = true) }
         }
     }
@@ -298,7 +336,7 @@ class LocationForegroundService : Service() {
             activityState = fix.activityState,
             timestampUtcMs = fix.timestampUtcMs,
             isPaused = false,
-            protocolCaps = PeerMessage.CAP_V2_FEATURES,
+            protocolCaps = PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC,
         )
         peerChannelManager.sendOrQueue(pkt)
     }
@@ -336,10 +374,11 @@ class LocationForegroundService : Service() {
         val pausedPkt = controller.buildPausedLocationPacket(
             seqId = seqId,
             nowUtcMs = System.currentTimeMillis(),
-            batteryPct = battery.levelPct,
-            isCharging = battery.isCharging,
+            batteryPct = if (pausedSettings.shareBatteryLevel) battery.levelPct else null,
+            isCharging = pausedSettings.shareBatteryLevel && battery.isCharging,
         )
-        scope.launch {
+        pauseJob?.cancel()
+        pauseJob = scope.launch {
             try {
                 historyRecorder.recordSelfPoint(
                     lat = 0.0,
@@ -360,9 +399,11 @@ class LocationForegroundService : Service() {
                     delay(800L)
                 }
             } finally {
-                peerChannelManager.sleepForDutyCycle()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                if (isActive && !startedActive) {
+                    peerChannelManager.sleepForDutyCycle()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }
     }
@@ -426,6 +467,7 @@ class LocationForegroundService : Service() {
         const val ACTION_PAUSE = "dev.together.p2p.ACTION_PAUSE_LOCATION"
         const val ACTION_LIVE = "dev.together.p2p.ACTION_LIVE_LOCATION"
         const val ACTION_BALANCED = "dev.together.p2p.ACTION_BALANCED_LOCATION"
+        const val ACTION_RESTORE_PROFILE = "dev.together.p2p.ACTION_RESTORE_PROFILE"
 
         fun startIntent(context: Context): Intent =
             Intent(context, LocationForegroundService::class.java).apply { action = ACTION_START }

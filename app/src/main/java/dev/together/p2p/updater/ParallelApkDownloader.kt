@@ -256,7 +256,7 @@ class ParallelApkDownloader(
                         onResolveRefresh(activeUrl)
                         throw IOException("CDN URL обновлен после HTTP ${resp.code}")
                     }
-                    val validSingle = chunk.start == 0L && chunk.endInclusive == totalBytes - 1L && resp.code == 200
+                    val validSingle = reqStart == 0L && chunk.endInclusive == totalBytes - 1L && resp.code == 200
                     if (resp.code != 206 && !validSingle) {
                         throw IOException("Ошибка сегмента ${chunk.start}-${chunk.endInclusive}: HTTP ${resp.code}")
                     }
@@ -352,6 +352,9 @@ class ParallelApkDownloader(
                     tracker.maybeSample(copied, maxOf(resolvedTotal, copied), force = false)?.let(onProgress)
                 }
             }
+        }
+        if (resolvedTotal > 0L && copied < resolvedTotal) {
+            throw IOException("Неполная загрузка APK: $copied из $resolvedTotal байт")
         }
         tracker.maybeSample(copied, maxOf(resolvedTotal, copied), force = true)?.let(onProgress)
     }

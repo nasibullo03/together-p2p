@@ -21,6 +21,7 @@ data class MapMarkerData(
     val isOnline: Boolean,
     val batteryPct: Int?,
     val isPaused: Boolean = false,
+    val avatarSha256: String? = null,
 )
 
 enum class MapCameraTarget {
@@ -40,6 +41,15 @@ data class LatLngPair(
     val lng: Double,
 )
 
+data class MapPlacePin(
+    val placeId: String,
+    val name: String,
+    val emoji: String,
+    val lat: Double,
+    val lng: Double,
+    val radiusMeters: Float,
+)
+
 data class HistoryRouteOverlay(
     val selfSegments: List<List<LatLngPair>> = emptyList(),
     val partnerSegments: List<List<LatLngPair>> = emptyList(),
@@ -53,7 +63,7 @@ object MapProximityPolicy {
     private const val GAP_SPLIT_MS = 15 * 60_000L
 
     fun isTogether(self: MapMarkerData?, partner: MapMarkerData?): Boolean {
-        if (self == null || partner == null || partner.isPaused) return false
+        if (self == null || partner == null || self.isPaused || partner.isPaused) return false
         return GeoMath.distanceMeters(self.lat, self.lng, partner.lat, partner.lng) <= TOGETHER_DISTANCE_METERS
     }
 

@@ -11,6 +11,8 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import dev.together.p2p.TogetherApp
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Schedules Play-compliant Doze keepalive alarms (`setAndAllowWhileIdle`)
@@ -84,9 +86,22 @@ class DozeKeepaliveReceiver : BroadcastReceiver() {
         if (intent?.action != WakeScheduler.ACTION_KEEPALIVE_TICK) return
         val app = context.applicationContext as? TogetherApp ?: return
         val pendingResult = goAsync()
-        WakeScheduler.withBoundedWakeLock(context, "KeepaliveTick", 12_000L) {
-            runCatching { app.container.onDozeKeepaliveTick() }
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TogetherP2P:KeepaliveTick")?.apply {
+            setReferenceCounted(false)
+            runCatching { acquire(15_000L) }
         }
-        pendingResult.finish()
+        app.container.appScope.launch {
+            try {
+                withTimeoutOrNull(12_000L) {
+                    runCatching { app.container.onDozeKeepaliveTick() }
+                }
+            } finally {
+                if (wakeLock?.isHeld == true) {
+                    runCatching { wakeLock.release() }
+                }
+                pendingResult.finish()
+            }
+        }
     }
 }

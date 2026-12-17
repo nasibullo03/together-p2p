@@ -10,6 +10,7 @@ import androidx.core.content.FileProvider
 import dev.together.p2p.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -101,7 +102,8 @@ class GitHubSelfUpdater(
         if (!enabled) return
         val cur = _state.value
         if (cur is UpdateState.Checking || cur is UpdateState.Downloading ||
-            cur is UpdateState.ReadyToInstall || cur is UpdateState.Available
+            cur is UpdateState.ReadyToInstall || cur is UpdateState.NeedsInstallPermission ||
+            cur is UpdateState.Available
         ) {
             return
         }
@@ -139,6 +141,7 @@ class GitHubSelfUpdater(
         if (GitHubReleaseParser.isNewerVersion(currentVersion, latest.tagName)) {
             _state.value = UpdateState.Available(latest)
         } else {
+            runCatching { File(context.cacheDir, "updates").deleteRecursively() }
             _state.value = if (silentIfUpToDate) UpdateState.Idle else UpdateState.UpToDate(currentVersion)
         }
     }
@@ -220,19 +223,6 @@ class GitHubSelfUpdater(
         if (!enabled) return@withContext
         _state.value = UpdateState.Downloading(0, release)
 
-        val expectedSha = if (release.checksumAssetUrl != null) {
-            val sumRes = executeStringGet(release.checksumAssetUrl, acceptJson = false)
-            if (sumRes.isFailure) {
-                _state.value = UpdateState.Error("Не удалось загрузить контрольную сумму SHA256SUMS.txt")
-                return@withContext
-            }
-            GitHubReleaseParser.extractExpectedSha256(sumRes.getOrThrow(), release.apkAssetName)
-                ?: run {
-                    _state.value = UpdateState.Error("Хэш ${release.apkAssetName} отсутствует в SHA256SUMS.txt")
-                    return@withContext
-                }
-        } else null
-
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
         updatesDir.listFiles()?.forEach { runCatching { it.delete() } }
         val targetApk = File(updatesDir, "together-update.apk")
@@ -246,6 +236,20 @@ class GitHubSelfUpdater(
         }.getOrNull()
 
         val downloaded = try {
+            val expectedSha = if (release.checksumAssetUrl != null) {
+                val sumRes = executeStringGet(release.checksumAssetUrl, acceptJson = false)
+                ensureActive()
+                if (sumRes.isFailure) {
+                    _state.value = UpdateState.Error("Не удалось загрузить контрольную сумму SHA256SUMS.txt")
+                    return@withContext
+                }
+                GitHubReleaseParser.extractExpectedSha256(sumRes.getOrThrow(), release.apkAssetName)
+                    ?: run {
+                        _state.value = UpdateState.Error("Хэш ${release.apkAssetName} отсутствует в SHA256SUMS.txt")
+                        return@withContext
+                    }
+            } else null
+
             downloader.downloadFile(
                 url = release.apkDownloadUrl,
                 expectedSizeHint = release.apkSizeBytes,
@@ -261,15 +265,16 @@ class GitHubSelfUpdater(
                     )
                 },
             )
-            Result.success(true)
+            Result.success(expectedSha)
         } catch (cancel: CancellationException) {
             runCatching { targetApk.delete() }
             if (_state.value is UpdateState.Downloading) {
-                _state.value = UpdateState.Available(release)
+                _state.value = UpdateState.Idle
             }
             throw cancel
         } catch (err: Throwable) {
-            Result.failure<Boolean>(err)
+            ensureActive()
+            Result.failure(err)
         } finally {
             runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
         }
@@ -280,6 +285,7 @@ class GitHubSelfUpdater(
             return@withContext
         }
 
+        val expectedSha = downloaded.getOrNull()
         when (val verify = ApkSignatureVerifier.verifyApkFile(context, targetApk, expectedSha)) {
             is ApkVerificationResult.Rejected -> {
                 runCatching { targetApk.delete() }

@@ -43,9 +43,12 @@ class SharedLocationEngine(context: Context) {
         tracker.stop()
     }
 
-    fun requestFreshFix(onReady: ((SmoothedFix) -> Unit)? = null) {
+    fun requestFreshFix(
+        notifyListeners: Boolean = true,
+        onReady: ((SmoothedFix) -> Unit)? = null,
+    ) {
         tracker.requestFreshFix { rawLoc ->
-            val smoothed = processLocation(rawLoc)
+            val smoothed = processLocation(rawLoc, notifyListeners = notifyListeners)
             if (smoothed != null) {
                 onReady?.invoke(smoothed)
             }
@@ -59,12 +62,14 @@ class SharedLocationEngine(context: Context) {
         return processLocation(cached)
     }
 
-    fun processLocation(location: Location): SmoothedFix? {
+    fun processLocation(location: Location, notifyListeners: Boolean = true): SmoothedFix? {
         val sample = location.toRawSample()
         val accepted = arbitrator.evaluate(sample) ?: return null
         val smoothed = kalman.update(accepted)
         _latestFix.value = smoothed
-        listeners.forEach { cb -> runCatching { cb(smoothed) } }
+        if (notifyListeners) {
+            listeners.forEach { cb -> runCatching { cb(smoothed) } }
+        }
         return smoothed
     }
 

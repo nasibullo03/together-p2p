@@ -73,7 +73,7 @@ fun AppNavHost(
             title = { Text("Заменить текущую пару?") },
             text = { Text("У вас уже настроен партнёр. Сбросить текущую связь и перейти к настройке новой пары по этой ссылке?") },
             confirmButton = {
-                TextButton(onClick = { coordinator.confirmOverwritePairing() }) {
+                TextButton(onClick = { viewModel.confirmOverwritePairingAndStop() }) {
                     Text("Заменить пару")
                 }
             },
@@ -131,7 +131,14 @@ fun AppNavHost(
             is UpdateState.ReadyToInstall -> AlertDialog(
                 onDismissRequest = { viewModel.dismissUpdatePrompt() },
                 title = { Text("Обновление ${up.release.tagName} готово") },
-                text = { Text("Цифровая подпись и SHA-256 проверены. Установить обновление сейчас?") },
+                text = {
+                    val verifyMsg = if (up.release.checksumAssetUrl != null) {
+                        "Цифровая подпись и SHA-256 проверены. Установить обновление сейчас?"
+                    } else {
+                        "Цифровая подпись APK проверена. Установить обновление сейчас?"
+                    }
+                    Text(verifyMsg)
+                },
                 confirmButton = {
                     TextButton(onClick = { viewModel.installReadyUpdate(context) }) {
                         Text("Установить")
@@ -196,10 +203,11 @@ fun AppNavHost(
 
             AppDestination.PROFILE -> ProfileScreen(
                 profile = state.profile,
-                selfPairUri = state.selfPairUri,
+                stableIdentityBadge = state.stableIdentityBadge,
                 canNavigateBack = state.pairingStep == PairingStep.PAIRED,
                 onBack = { coordinator.navigate(AppDestination.SETTINGS) },
                 onPickAvatar = { uri -> viewModel.handleAvatarPicked(uri) },
+                onRemoveAvatar = { viewModel.removeSelfAvatar() },
                 onSaveAndContinue = { name ->
                     viewModel.saveDisplayNameAndSync(name)
                     val target = if (state.pairingStep == PairingStep.PAIRED) {
@@ -218,10 +226,7 @@ fun AppNavHost(
                 onMarkSelfCodeShared = { coordinator.markSelfCodeShared() },
                 onImportPartnerCode = { raw -> coordinator.importPartnerCode(raw) },
                 onFinalizeMutualExchange = { coordinator.finalizeMutualExchange() },
-                onConfirmSasMatch = {
-                    coordinator.confirmSasMatch()
-                    viewModel.startPeerAndTrackingIfReady()
-                },
+                onConfirmSasMatch = { viewModel.confirmSasMatchAndStart() },
                 onResetPairing = { viewModel.resetPairingAndRestartTor() },
             )
 
@@ -243,9 +248,16 @@ fun AppNavHost(
                 onSelectHistoryFilter = { f -> viewModel.setHistoryFilter(f) },
                 onSelectHistoryWindowHours = { hrs -> viewModel.setHistoryWindowHours(hrs) },
                 onChangeHistoryReplay = { prog -> viewModel.setHistoryReplayProgress(prog) },
+                onToggleHistoryExpanded = { viewModel.setHistoryExpanded(!state.historyExpanded) },
                 onWipeHistory = { viewModel.wipeHistoryNow() },
                 onOpenSettings = { coordinator.navigate(AppDestination.SETTINGS) },
                 onOpenPairing = { coordinator.navigate(AppDestination.PAIRING) },
+                onUpdateSelfMoodNote = { emoji, text, ttlHours -> viewModel.updateSelfMoodNote(emoji, text, ttlHours) },
+                onClearSelfMoodNote = { viewModel.clearSelfMoodNote() },
+                onSaveSharedPlace = { name, emoji, lat, lng, radius ->
+                    viewModel.saveSharedPlace(name, emoji, lat, lng, radius)
+                },
+                onDeleteSharedPlace = { placeId -> viewModel.deleteSharedPlace(placeId) },
             )
 
             AppDestination.SETTINGS -> SettingsScreen(

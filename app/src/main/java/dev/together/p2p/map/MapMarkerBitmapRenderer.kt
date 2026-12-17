@@ -155,8 +155,10 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         selfAvatarPath: String?,
         partnerName: String,
         partnerAvatarPath: String?,
+        selfAvatarSha256: String? = null,
+        partnerAvatarSha256: String? = null,
     ): Bitmap {
-        val key = "together|$selfName|$selfAvatarPath|$partnerName|$partnerAvatarPath"
+        val key = "together|$selfName|$selfAvatarSha256|$selfAvatarPath|$partnerName|$partnerAvatarSha256|$partnerAvatarPath"
         cache.get(key)?.let { return it }
 
         val sName = selfName.ifBlank { "Я" }.take(10)
@@ -365,6 +367,49 @@ class MapMarkerBitmapRenderer(private val density: Float) {
                 BitmapFactory.decodeFile(f.absolutePath, it)
             }
         }.getOrNull()
+    }
+
+    fun renderSharedPlacePin(
+        cacheKey: String,
+        name: String,
+        emoji: String,
+    ): Bitmap {
+        cache.get(cacheKey)?.let { return it }
+        val cleanEmoji = emoji.trim().ifBlank { "📍" }.take(4)
+        val cleanName = name.trim().ifBlank { "Место" }.take(14)
+        val label = "$cleanEmoji $cleanName"
+
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#881337")
+            textSize = dp(11f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val textW = textPaint.measureText(label)
+        val pillH = dp(24f)
+        val pillW = (textW + dp(18f)).coerceAtLeast(dp(44f))
+        val pad = dp(4f)
+        val totalW = (pillW + pad * 2f).roundToInt()
+        val totalH = (pillH + pad * 2f).roundToInt()
+
+        val bmp = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val rect = RectF(pad, pad, pad + pillW, pad + pillH)
+        val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(45, 30, 10, 20) }
+        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(238, 255, 241, 246) }
+        val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(1.2f)
+            color = Color.parseColor("#FDA4AF")
+        }
+        canvas.drawRoundRect(RectF(rect.left, rect.top + dp(1f), rect.right, rect.bottom + dp(1f)), pillH / 2f, pillH / 2f, shadow)
+        canvas.drawRoundRect(rect, pillH / 2f, pillH / 2f, bg)
+        canvas.drawRoundRect(rect, pillH / 2f, pillH / 2f, border)
+
+        val fm = textPaint.fontMetrics
+        canvas.drawText(label, rect.centerX(), rect.centerY() - (fm.ascent + fm.descent) / 2f, textPaint)
+        cache.put(cacheKey, bmp)
+        return bmp
     }
 
     fun clear() {

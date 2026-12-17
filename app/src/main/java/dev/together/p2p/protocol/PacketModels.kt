@@ -19,7 +19,32 @@ enum class PulseType {
     WHERE_ARE_YOU,
     MISS_YOU,
     PING_NOW,
+    HUG,
+    THINKING_OF_YOU,
+    GOOD_NIGHT,
+    ;
+
+    val isV3Only: Boolean
+        get() = this == HUG || this == THINKING_OF_YOU || this == GOOD_NIGHT
+
+    fun toLegacyCompat(): PulseType = when (this) {
+        HUG, THINKING_OF_YOU -> MISS_YOU
+        GOOD_NIGHT -> WAVE
+        else -> this
+    }
 }
+
+@Serializable
+data class SharedPlacePayload(
+    val placeId: String,
+    val name: String,
+    val emoji: String,
+    val lat: Double,
+    val lng: Double,
+    val radiusMeters: Float,
+    val updatedAtUtcMs: Long,
+    val isDeleted: Boolean = false,
+)
 
 @Serializable
 sealed interface PeerMessage {
@@ -167,8 +192,27 @@ sealed interface PeerMessage {
         val upToTimestampMs: Long,
     ) : PeerMessage
 
+    @Serializable
+    data class MoodNotePacket(
+        val seqId: Long,
+        val emoji: String,
+        val text: String,
+        val updatedAtUtcMs: Long,
+        val expiresAtUtcMs: Long,
+        val protocolCaps: Int = CAP_V2_FEATURES or CAP_V3_ROMANTIC,
+    ) : PeerMessage
+
+    @Serializable
+    data class SharedPlaceSyncPacket(
+        val seqId: Long,
+        val places: List<SharedPlacePayload>,
+        val syncTimestampUtcMs: Long,
+        val protocolCaps: Int = CAP_V2_FEATURES or CAP_V3_ROMANTIC,
+    ) : PeerMessage
+
     companion object {
         const val CAP_V2_FEATURES = 1 shl 0
+        const val CAP_V3_ROMANTIC = 1 shl 1
 
         @OptIn(ExperimentalSerializationApi::class)
         private val cbor = Cbor { ignoreUnknownKeys = true }

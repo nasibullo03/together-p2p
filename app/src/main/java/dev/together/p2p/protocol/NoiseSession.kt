@@ -24,6 +24,7 @@ class NoiseSession private constructor(
     private val sendCounter = AtomicLong(0L)
     private val recvCounter = AtomicLong(0L)
     private val encryptLock = Any()
+    private val decryptLock = Any()
     @Volatile private var closed = false
 
     fun keyFingerprint(): String = fingerprint
@@ -48,7 +49,7 @@ class NoiseSession private constructor(
             .array()
     }
 
-    fun decryptMessage(frame: ByteArray): PeerMessage {
+    fun decryptMessage(frame: ByteArray): PeerMessage = synchronized(decryptLock) {
         check(!closed) { "Session is closed" }
         if (frame.size < 8 + 16) {
             throw SecurityException("Encrypted frame too short")
@@ -85,9 +86,13 @@ class NoiseSession private constructor(
     }
 
     override fun close() {
-        closed = true
-        sendKey.fill(0)
-        recvKey.fill(0)
+        synchronized(encryptLock) {
+            synchronized(decryptLock) {
+                closed = true
+                sendKey.fill(0)
+                recvKey.fill(0)
+            }
+        }
     }
 
     private fun counterToNonce(seq: Long): ByteArray =

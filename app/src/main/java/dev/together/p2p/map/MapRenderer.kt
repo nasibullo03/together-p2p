@@ -16,6 +16,10 @@ fun PartnerMapView(
     onTileBlockedOverTor: (TileFallbackAction.ShowTorBlockedBanner) -> Unit,
     modifier: Modifier = Modifier,
     historyOverlay: HistoryRouteOverlay = HistoryRouteOverlay(),
+    sharedPlaces: List<MapPlacePin> = emptyList(),
+    tileReloadTrigger: Int = 0,
+    cameraFocusPoint: LatLngPair? = null,
+    onMapLongClick: (Double, Double) -> Unit = { _, _ -> },
 ) {
     if (provider == MapProvider.GOOGLE_MAPS && GoogleMapsOption.isAvailableInBuild()) {
         GoogleMapsOptionView(
@@ -39,6 +43,10 @@ fun PartnerMapView(
             onTileBlockedOverTor = onTileBlockedOverTor,
             modifier = modifier,
             historyOverlay = historyOverlay,
+            sharedPlaces = sharedPlaces,
+            tileReloadTrigger = tileReloadTrigger,
+            cameraFocusPoint = cameraFocusPoint,
+            onMapLongClick = onMapLongClick,
         )
     }
 }

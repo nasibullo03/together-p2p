@@ -115,15 +115,24 @@ class MovementHistoryRecorder(
         val insertedId = historyDao.insertIgnore(entity)
         if (insertedId > 0L) {
             lastPartnerPoint = entity.copy(id = insertedId)
-            updatePartnerSyncedWatermark(packet.timestampUtcMs)
+            val syncState = syncDao.getState()
+            val contiguousLive = prev != null &&
+                (packet.timestampUtcMs - prev.timestampUtcMs) in 1L..CONTIGUOUS_LIVE_WINDOW_MS &&
+                (syncState?.partnerLastSyncedTsMs ?: 0L) >= prev.timestampUtcMs - CONTIGUOUS_LIVE_WINDOW_MS
+            if (contiguousLive) {
+                updatePartnerSyncedWatermark(packet.timestampUtcMs)
+            }
             return true
         }
         return false
     }
 
-    suspend fun buildNextPendingBatch(maxPoints: Int = 120): PeerMessage.HistoryBatchPacket? = mutex.withLock {
+    suspend fun buildNextPendingBatch(
+        maxPoints: Int = 120,
+        minAfterTsMs: Long? = null,
+    ): PeerMessage.HistoryBatchPacket? = mutex.withLock {
         val state = syncDao.getState()
-        val afterTs = state?.ackedByPartnerUpToTsMs ?: 0L
+        val afterTs = maxOf(state?.ackedByPartnerUpToTsMs ?: 0L, minAfterTsMs ?: 0L)
         val pending = historyDao.listPendingSync(
             owner = HistoryOwner.SELF,
             afterTsMs = afterTs,
@@ -145,6 +154,15 @@ class MovementHistoryRecorder(
         }
         val batchId = pending.last().timestampUtcMs
         return HistoryBatchCodec.encodeBatch(batchId = batchId, points = wire)
+    }
+
+    suspend fun hasPendingSync(): Boolean = mutex.withLock {
+        val afterTs = syncDao.getState()?.ackedByPartnerUpToTsMs ?: 0L
+        historyDao.listPendingSync(
+            owner = HistoryOwner.SELF,
+            afterTsMs = afterTs,
+            limit = 1,
+        ).isNotEmpty()
     }
 
     suspend fun onHistoryBatchAck(ack: PeerMessage.HistoryBatchAck) = mutex.withLock {
@@ -271,5 +289,6 @@ class MovementHistoryRecorder(
     companion object {
         private const val MAX_RECORD_ACCURACY_METERS = 120f
         private const val GAP_BREAK_MS = 15 * 60_000L
+        private const val CONTIGUOUS_LIVE_WINDOW_MS = 120_000L
     }
 }

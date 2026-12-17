@@ -18,7 +18,7 @@ object PermissionStateChecker {
         } else {
             true
         }
-        val activity = hasPermission(context, Manifest.permission.ACTIVITY_RECOGNITION)
+        val activity = false
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val batteryIgnored = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
 

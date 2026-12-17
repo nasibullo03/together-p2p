@@ -25,7 +25,8 @@ import dev.together.p2p.protocol.PulseType
  */
 class PulseNotificationHelper(private val context: Context) {
     private val appContext = context.applicationContext
-    private var lastNotifiedSeqId = -1L
+    private val recentSeqIds = ArrayDeque<Long>(MAX_DEDUPE_SEQ_CACHE)
+    private var nextSlot = 0
 
     fun ensureChannel() {
         val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
@@ -50,18 +51,21 @@ class PulseNotificationHelper(private val context: Context) {
         nm.createNotificationChannel(channel)
     }
 
-    @Synchronized
-    fun notifyIncomingPulse(pulse: PeerMessage.PulsePacket, partnerDisplayName: String?) {
-        if (pulse.pulseType == PulseType.PING_NOW) return
-        if (pulse.seqId > 0L && pulse.seqId == lastNotifiedSeqId) return
-
+    private fun canPostNotifications(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
+            return ContextCompat.checkSelfPermission(
                 appContext,
                 Manifest.permission.POST_NOTIFICATIONS,
             ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return
         }
+        return true
+    }
+
+    @Synchronized
+    fun notifyIncomingPulse(pulse: PeerMessage.PulsePacket, partnerDisplayName: String?) {
+        if (pulse.pulseType == PulseType.PING_NOW) return
+        if (pulse.seqId > 0L && pulse.seqId in recentSeqIds) return
+        if (!canPostNotifications()) return
 
         ensureChannel()
         val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
@@ -70,14 +74,30 @@ class PulseNotificationHelper(private val context: Context) {
             PulseType.MISS_YOU -> "❤️ $safeName скучает по вам" to "Нажмите, чтобы открыть карту и ответить"
             PulseType.WAVE -> "👋 $safeName машет вам" to "Передал(а) тёплый привет прямо сейчас"
             PulseType.WHERE_ARE_YOU -> "📍 $safeName спрашивает, как вы" to "Откройте карту, чтобы увидеть позицию"
+            PulseType.HUG -> "🫂 $safeName обнимает вас" to "Крепкие объятия прямо сейчас"
+            PulseType.THINKING_OF_YOU -> "✨ $safeName думает о вас" to "Нежный знак внимания"
+            PulseType.GOOD_NIGHT -> "🌙 $safeName желает спокойной ночи" to "Сладких снов"
             PulseType.PING_NOW -> return
         }
+
+        val notifId = NOTIFICATION_BASE_ID + nextSlot
+        nextSlot = (nextSlot + 1) % MAX_CONCURRENT_PULSE_NOTIFS
 
         val openIntent = PendingIntent.getActivity(
             appContext,
             pulse.seqId.toInt(),
             Intent(appContext, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val replyIntent = PendingIntent.getBroadcast(
+            appContext,
+            notifId,
+            Intent(appContext, PulseReplyReceiver::class.java).apply {
+                action = PulseReplyReceiver.ACTION_QUICK_REPLY
+                putExtra(PulseReplyReceiver.EXTRA_NOTIF_ID, notifId)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -93,15 +113,71 @@ class PulseNotificationHelper(private val context: Context) {
             .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
+            .addAction(R.drawable.ic_notification, "Ответить ❤️", replyIntent)
             .build()
 
-        lastNotifiedSeqId = pulse.seqId
-        val id = NOTIFICATION_BASE_ID + ((pulse.seqId.toInt() and 0x07))
-        runCatching { nm.notify(id, notification) }
+        if (pulse.seqId > 0L) {
+            if (recentSeqIds.size >= MAX_DEDUPE_SEQ_CACHE) {
+                recentSeqIds.removeFirst()
+            }
+            recentSeqIds.addLast(pulse.seqId)
+        }
+        runCatching { nm.notify(notifId, notification) }
+    }
+
+    @Synchronized
+    fun notifyPartnerArrivedAtPlace(
+        placeName: String,
+        placeEmoji: String,
+        partnerDisplayName: String?,
+    ) {
+        if (!canPostNotifications()) return
+        ensurePlacesChannel()
+        val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val safeName = partnerDisplayName?.takeIf { it.isNotBlank() } ?: "Партнёр"
+        val cleanEmoji = placeEmoji.ifBlank { "📍" }
+        val openIntent = PendingIntent.getActivity(
+            appContext,
+            PLACE_NOTIF_ID,
+            Intent(appContext, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(appContext, PLACES_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setColor(Color.parseColor("#E11D48"))
+            .setContentTitle("$cleanEmoji $safeName рядом с местом «$placeName»")
+            .setContentText("Локальная геометка • Без серверов")
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+            .build()
+        runCatching { nm.notify(PLACE_NOTIF_ID, notification) }
+    }
+
+    private fun ensurePlacesChannel() {
+        val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        if (nm.getNotificationChannel(PLACES_CHANNEL_ID) != null) return
+        val channel = NotificationChannel(
+            PLACES_CHANNEL_ID,
+            "Наши места",
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            description = "Тихие локальные уведомления о прибытии в выбранные места"
+            enableLights(true)
+            lightColor = Color.parseColor("#E11D48")
+        }
+        nm.createNotificationChannel(channel)
     }
 
     companion object {
         const val CHANNEL_ID = "together_love_pulses"
+        const val PLACES_CHANNEL_ID = "together_shared_places"
         const val NOTIFICATION_BASE_ID = 2001
+        const val PLACE_NOTIF_ID = 2100
+        private const val MAX_DEDUPE_SEQ_CACHE = 32
+        private const val MAX_CONCURRENT_PULSE_NOTIFS = 16
     }
 }

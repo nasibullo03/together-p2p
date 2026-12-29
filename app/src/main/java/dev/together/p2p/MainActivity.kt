@@ -27,6 +27,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,6 +36,11 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.together.p2p.diagnostics.DiagnosticComponent
+import dev.together.p2p.diagnostics.DiagnosticEventId
+import dev.together.p2p.diagnostics.DiagnosticLevel
+import dev.together.p2p.diagnostics.DiagnosticResult
+import dev.together.p2p.ui.AppDestination
 import dev.together.p2p.ui.MainViewModel
 import dev.together.p2p.ui.navigation.AppNavHost
 import dev.together.p2p.ui.theme.TogetherTheme
@@ -46,6 +52,7 @@ class MainActivity : FragmentActivity() {
     private var promptActive = false
     private var pendingDeepLinkUri: String? = null
     private var lockDeviceMissingSecurity by mutableStateOf(false)
+    private var startedDispatchForForeground = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,20 +73,26 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val uiState by viewModel.state.collectAsStateWithLifecycle()
+            val vaultError by TogetherApp.from(this).container.prefsStore.vaultErrorFlow.collectAsStateWithLifecycle()
             val lockEnabled = uiState.settings.appSettings.appLockEnabled
+            val screenSecure = lockEnabled ||
+                uiState.settings.appSettings.screenCaptureProtected ||
+                uiState.destination == AppDestination.PAIRING ||
+                uiState.destination == AppDestination.DIAGNOSTIC
             val isUnlockedNow = unlocked || !lockEnabled
-            LaunchedEffect(lockEnabled) {
-                if (lockEnabled) {
+            LaunchedEffect(screenSecure) {
+                if (screenSecure) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
             }
             LaunchedEffect(isUnlockedNow) {
-                if (isUnlockedNow) {
+                TogetherApp.from(this@MainActivity).container.isUiInForeground = isUnlockedNow
+                if (isUnlockedNow && !startedDispatchForForeground) {
+                    startedDispatchForForeground = true
                     consumePendingDeepLink()
                     viewModel.onActivityStarted()
-                    viewModel.refreshPermissions()
                 }
             }
             TogetherTheme(
@@ -88,6 +101,32 @@ class MainActivity : FragmentActivity() {
             ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     if (isUnlockedNow) {
+                        var vaultErrorDismissed by remember(vaultError) { mutableStateOf(false) }
+                        if (vaultError != null && !vaultErrorDismissed) {
+                            androidx.compose.material3.AlertDialog(
+                                onDismissRequest = { vaultErrorDismissed = true },
+                                title = { Text("Ошибка защищённого хранилища") },
+                                text = { Text(vaultError.orEmpty()) },
+                                confirmButton = {
+                                    androidx.compose.material3.TextButton(
+                                        onClick = {
+                                            if (!viewModel.retryVaultUnlock()) {
+                                                vaultErrorDismissed = true
+                                            }
+                                        },
+                                    ) {
+                                        Text("Повторить")
+                                    }
+                                },
+                                dismissButton = {
+                                    androidx.compose.material3.TextButton(
+                                        onClick = { vaultErrorDismissed = true },
+                                    ) {
+                                        Text("Закрыть")
+                                    }
+                                },
+                            )
+                        }
                         AppNavHost(viewModel = viewModel, state = uiState)
                     } else {
                         Column(
@@ -143,11 +182,24 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
+        val logger = TogetherApp.from(this).container.diagnosticLogger
         val lockRequired = viewModel.state.value.settings.appSettings.appLockEnabled
+        TogetherApp.from(this).container.isUiInForeground = !lockRequired || unlocked
+        logger.updateStates(appState = "FOREGROUND")
+        logger.record(
+            level = DiagnosticLevel.INFO,
+            component = DiagnosticComponent.APP,
+            eventId = DiagnosticEventId.ANDROID_LIFECYCLE_CHANGED,
+            operation = "ON_START",
+            result = DiagnosticResult.STATE,
+        )
         lockDeviceMissingSecurity = lockRequired && !canAuthenticateDevice()
         if (!lockRequired || unlocked) {
             consumePendingDeepLink()
-            viewModel.onActivityStarted()
+            if (!startedDispatchForForeground) {
+                startedDispatchForForeground = true
+                viewModel.onActivityStarted()
+            }
         } else if (canAuthenticateDevice() && !promptActive) {
             promptUnlock()
         }
@@ -166,13 +218,24 @@ class MainActivity : FragmentActivity() {
         super.onResume()
         val lockRequired = viewModel.state.value.settings.appSettings.appLockEnabled
         lockDeviceMissingSecurity = lockRequired && !canAuthenticateDevice()
-        if (!lockRequired || unlocked) {
+        if ((!lockRequired || unlocked) && startedDispatchForForeground) {
             viewModel.refreshPermissions()
         }
     }
 
     override fun onStop() {
         if (!isChangingConfigurations) {
+            startedDispatchForForeground = false
+            val container = TogetherApp.from(this).container
+            container.isUiInForeground = false
+            container.diagnosticLogger.updateStates(appState = "BACKGROUND")
+            container.diagnosticLogger.record(
+                level = DiagnosticLevel.INFO,
+                component = DiagnosticComponent.APP,
+                eventId = DiagnosticEventId.ANDROID_LIFECYCLE_CHANGED,
+                operation = "ON_STOP",
+                result = DiagnosticResult.STATE,
+            )
             viewModel.onActivityStopped()
             if (viewModel.state.value.settings.appSettings.appLockEnabled) {
                 unlocked = false
@@ -181,23 +244,33 @@ class MainActivity : FragmentActivity() {
         super.onStop()
     }
 
+    override fun onDestroy() {
+        if (isFinishing) {
+            val container = TogetherApp.from(this).container
+            container.diagnosticLogger.record(
+                level = DiagnosticLevel.INFO,
+                component = DiagnosticComponent.APP,
+                eventId = DiagnosticEventId.APP_TERMINATED,
+                operation = "ON_DESTROY_FINISHING",
+                result = DiagnosticResult.STATE,
+            )
+        }
+        super.onDestroy()
+    }
+
     @Suppress("DEPRECATION")
     private fun applyTaskDescription() {
         runCatching {
-            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                ActivityManager.TaskDescription.Builder()
-                    .setLabel(getString(R.string.app_name))
-            } else {
-                ActivityManager.TaskDescription.Builder()
-            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                builder.setIcon(R.mipmap.ic_launcher)
+                val desc = ActivityManager.TaskDescription.Builder()
+                    .setLabel(getString(R.string.app_name))
+                    .setIcon(R.mipmap.ic_launcher)
+                    .build()
+                setTaskDescription(desc)
             } else {
                 val bmp = BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher)
                 setTaskDescription(ActivityManager.TaskDescription(getString(R.string.app_name), bmp))
-                return
             }
-            setTaskDescription(builder.build())
         }
     }
 

@@ -135,7 +135,10 @@ class LocationArbitrator {
             if (sample.lat.isNaN() || sample.lng.isNaN()) return false
             if (sample.lat !in -90.0..90.0 || sample.lng !in -180.0..180.0) return false
             if (sample.lat == 0.0 && sample.lng == 0.0) return false
-            if (sample.accuracyMeters.isNaN() || sample.accuracyMeters <= 0f || sample.accuracyMeters > MAX_INITIAL_ACCURACY_METERS) {
+            if (!sample.accuracyMeters.isFinite() || sample.accuracyMeters <= 0f || sample.accuracyMeters > MAX_INITIAL_ACCURACY_METERS) {
+                return false
+            }
+            if (!sample.speedMps.isFinite() || !sample.bearingDeg.isFinite()) {
                 return false
             }
             return true

@@ -15,7 +15,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CenterFocusStrong
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Place
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -43,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.together.p2p.storage.SharedPlaceEntity
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -53,6 +56,7 @@ fun MoodNoteDialog(
     onSave: (emoji: String, text: String, ttlHours: Int) -> Unit,
     onClear: () -> Unit,
     onDismiss: () -> Unit,
+    partnerSupportsV3: Boolean = true,
 ) {
     val emojis = listOf("💕", "☕", "🚗", "🫂", "🌙", "🎧", "😴", "✨")
     val presets = listOf(
@@ -118,6 +122,13 @@ fun MoodNoteDialog(
                         )
                     }
                 }
+                if (!partnerSupportsV3) {
+                    Text(
+                        text = "Партнёр использует v1.4 — статус настроения отобразится у него после обновления до v1.5+.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         },
         confirmButton = {
@@ -161,14 +172,17 @@ fun SharedPlacesDialog(
     selfLatLng: Pair<Double, Double>?,
     partnerLatLng: Pair<Double, Double>?,
     onAddPlace: (name: String, emoji: String, lat: Double, lng: Double, radiusMeters: Float) -> Unit,
+    onUpdatePlace: (placeId: String, name: String, emoji: String, radiusMeters: Float) -> Unit = { _, _, _, _ -> },
     onDeletePlace: (String) -> Unit,
     onFocusPlace: (SharedPlaceEntity) -> Unit,
     onDismiss: () -> Unit,
+    partnerSupportsV3: Boolean = true,
 ) {
     val templates = listOf("🏠" to "Дом", "💼" to "Работа", "☕" to "Наше кафе", "❤️" to "Наше место")
     var emoji by remember { mutableStateOf("🏠") }
     var name by remember { mutableStateOf(if (draftLatLng != null) "Наше место" else "") }
     var radiusMeters by remember { mutableFloatStateOf(120f) }
+    var editingPlaceId by remember { mutableStateOf<String?>(null) }
     var useSelfCoord by remember(draftLatLng, selfLatLng, partnerLatLng) {
         mutableStateOf(selfLatLng != null || partnerLatLng == null)
     }
@@ -213,12 +227,38 @@ fun SharedPlacesDialog(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(place.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                                     Text(
-                                        text = "Радиус ${place.radiusMeters.roundToInt()} м",
+                                        text = "Радиус ${place.radiusMeters.roundToInt()} м · на карте",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                IconButton(onClick = { onDeletePlace(place.placeId) }) {
+                                Icon(
+                                    Icons.Outlined.CenterFocusStrong,
+                                    contentDescription = "Показать на карте",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(end = 4.dp),
+                                )
+                                IconButton(
+                                    onClick = {
+                                        editingPlaceId = place.placeId
+                                        name = place.name
+                                        emoji = place.emoji
+                                        radiusMeters = place.radiusMeters.coerceIn(50f, 500f)
+                                    },
+                                ) {
+                                    Icon(Icons.Outlined.Edit, contentDescription = "Редактировать место")
+                                }
+                                IconButton(
+                                    onClick = {
+                                        if (editingPlaceId == place.placeId) {
+                                            editingPlaceId = null
+                                            name = ""
+                                            emoji = "🏠"
+                                            radiusMeters = 120f
+                                        }
+                                        onDeletePlace(place.placeId)
+                                    },
+                                ) {
                                     Icon(Icons.Outlined.DeleteOutline, contentDescription = "Удалить место")
                                 }
                             }
@@ -227,7 +267,11 @@ fun SharedPlacesDialog(
                     HorizontalDivider()
                 }
 
-                Text("Добавить новое место:", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (editingPlaceId != null) "Изменить место:" else "Добавить новое место:",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -252,7 +296,7 @@ fun SharedPlacesDialog(
                 )
                 if (draftLatLng != null) {
                     Text(
-                        text = "Точка с карты: ${String.format("%.4f, %.4f", draftLatLng.first, draftLatLng.second)}",
+                        text = "Точка с карты: ${String.format(Locale.US, "%.4f, %.4f", draftLatLng.first, draftLatLng.second)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -286,21 +330,46 @@ fun SharedPlacesDialog(
                     Slider(
                         value = radiusMeters,
                         onValueChange = { radiusMeters = it },
-                        valueRange = 80f..250f,
+                        valueRange = 50f..500f,
+                    )
+                }
+                if (!partnerSupportsV3) {
+                    Text(
+                        text = "Партнёр на v1.4 — общие места синхронизируются, как только оба обновитесь до v1.5+.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 OutlinedButton(
                     onClick = {
-                        val c = chosenCoord ?: return@OutlinedButton
-                        onAddPlace(name.ifBlank { "Наше место" }, emoji, c.first, c.second, radiusMeters)
-                        name = ""
+                        val editId = editingPlaceId
+                        if (editId != null) {
+                            onUpdatePlace(editId, name.ifBlank { "Наше место" }, emoji, radiusMeters)
+                            editingPlaceId = null
+                            name = ""
+                        } else {
+                            val c = chosenCoord ?: return@OutlinedButton
+                            onAddPlace(name.ifBlank { "Наше место" }, emoji, c.first, c.second, radiusMeters)
+                            name = ""
+                        }
                     },
-                    enabled = chosenCoord != null,
+                    enabled = editingPlaceId != null || chosenCoord != null,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(Icons.Outlined.Place, contentDescription = null)
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Сохранить место")
+                    Text(if (editingPlaceId != null) "Сохранить изменения" else "Сохранить место")
+                }
+                if (editingPlaceId != null) {
+                    TextButton(
+                        onClick = {
+                            editingPlaceId = null
+                            name = ""
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Отмена редактирования")
+                    }
                 }
             }
         },

@@ -2,6 +2,7 @@ package dev.together.p2p.map
 
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import dev.together.p2p.tor.TorHttpProxyConfig
 
 @Composable
 fun PartnerMapView(
@@ -19,6 +20,7 @@ fun PartnerMapView(
     sharedPlaces: List<MapPlacePin> = emptyList(),
     tileReloadTrigger: Int = 0,
     cameraFocusPoint: LatLngPair? = null,
+    torHttpProxyConfig: TorHttpProxyConfig? = null,
     onMapLongClick: (Double, Double) -> Unit = { _, _ -> },
 ) {
     if (provider == MapProvider.GOOGLE_MAPS && GoogleMapsOption.isAvailableInBuild()) {
@@ -28,7 +30,15 @@ fun PartnerMapView(
             cameraTarget = cameraTarget,
             cameraTrigger = cameraTrigger,
             modifier = modifier,
+            tilesOverTor = tilesOverTor,
+            torSocksPort = torSocksPort,
+            torHttpProxyConfig = torHttpProxyConfig,
+            onTileBlockedOverTor = onTileBlockedOverTor,
             historyOverlay = historyOverlay,
+            sharedPlaces = sharedPlaces,
+            tileReloadTrigger = tileReloadTrigger,
+            cameraFocusPoint = cameraFocusPoint,
+            onMapLongClick = onMapLongClick,
         )
     } else {
         MapLibreMapView(
@@ -46,6 +56,7 @@ fun PartnerMapView(
             sharedPlaces = sharedPlaces,
             tileReloadTrigger = tileReloadTrigger,
             cameraFocusPoint = cameraFocusPoint,
+            torHttpProxyConfig = torHttpProxyConfig,
             onMapLongClick = onMapLongClick,
         )
     }

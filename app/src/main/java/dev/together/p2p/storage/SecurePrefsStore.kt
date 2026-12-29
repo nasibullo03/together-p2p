@@ -4,6 +4,12 @@ import android.content.Context
 import dev.together.p2p.crypto.ClientAuthKeyPair
 import dev.together.p2p.crypto.IdentityKeys
 import dev.together.p2p.crypto.MasterCipher
+import dev.together.p2p.diagnostics.DiagnosticComponent
+import dev.together.p2p.diagnostics.DiagnosticEventId
+import dev.together.p2p.diagnostics.DiagnosticLevel
+import dev.together.p2p.diagnostics.DiagnosticLogger
+import dev.together.p2p.diagnostics.DiagnosticPrivacyFilter
+import dev.together.p2p.diagnostics.DiagnosticResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +30,13 @@ data class PairConfig(
     val roleTag: String,
     val sasVerified: Boolean,
 ) {
+    fun zeroize() {
+        partnerIdentityX25519Pub.fill(0)
+        partnerIdentityEd25519Pub.fill(0)
+        partnerClientAuthX25519Pub.fill(0)
+        pairRootSecret.fill(0)
+    }
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is PairConfig) return false
@@ -76,7 +89,7 @@ enum class StoredBridgeMode {
 data class AppSettings(
     val disclosureAccepted: Boolean = false,
     val mapProvider: StoredMapProvider = StoredMapProvider.MAPLIBRE_OPENFREEMAP_LIGHT,
-    val tilesOverTor: Boolean = false,
+    val tilesOverTor: Boolean = true,
     val customMapStyleUrl: String = "",
     val bridgeMode: StoredBridgeMode = StoredBridgeMode.AUTO,
     val customBridgeLines: String = "",
@@ -84,9 +97,17 @@ data class AppSettings(
     val shareBatteryLevel: Boolean = true,
     val liveModeEnabled: Boolean = false,
     val isInvisiblePaused: Boolean = false,
+    val invisibleUntilUtcMs: Long = 0L,
     val autostartEnabled: Boolean = false,
+    val oemAutostartReviewed: Boolean = false,
     val appLockEnabled: Boolean = false,
+    val screenCaptureProtected: Boolean = true,
+    val updatesOverTor: Boolean = true,
+    val diagnosticModeEnabled: Boolean = true,
     val autoCheckUpdates: Boolean = true,
+    val placeArrivalNotificationsEnabled: Boolean = true,
+    val placeDepartureNotificationsEnabled: Boolean = true,
+    val lowBatteryAlertEnabled: Boolean = true,
     val movementHistoryEnabled: Boolean = true,
     val historyRetentionHours: Int = 168,
     val historyShareWithPartner: Boolean = true,
@@ -96,7 +117,12 @@ data class AppSettings(
     val selfMoodText: String = "",
     val selfMoodUpdatedAtUtcMs: Long = 0L,
     val selfMoodExpiresAtUtcMs: Long = 0L,
-    val placeArrivalNotificationsEnabled: Boolean = true,
+    val partnerSupportsV3: Boolean = false,
+    val pulseSoundEnabled: Boolean = true,
+    val quietHoursEnabled: Boolean = false,
+    val quietHoursStartHour: Int = 23,
+    val quietHoursEndHour: Int = 8,
+    val suppressAlertsInForeground: Boolean = true,
 )
 
 @Serializable
@@ -124,15 +150,40 @@ class SecurePrefsStore(
     private val context: Context,
     private val masterCipher: MasterCipher,
     private val fileName: String = "together_secure_vault.enc",
+    private val diagnosticLogger: DiagnosticLogger? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val lock = Any()
     private val vaultFile: File get() = File(context.filesDir, fileName)
+    private var cachedVault: SecureVaultState? = null
+    private var vaultLoadFailed: Boolean = false
     private val _settingsFlow by lazy { MutableStateFlow(loadSettings()) }
     val settingsFlow: StateFlow<AppSettings> get() = _settingsFlow.asStateFlow()
+    private val _vaultErrorFlow = MutableStateFlow<String?>(null)
+    val vaultErrorFlow: StateFlow<String?> = _vaultErrorFlow.asStateFlow()
+
+    val isVaultLoadFailed: Boolean
+        get() = synchronized(lock) { vaultLoadFailed }
+
+    fun retryLoadVault(): Boolean = synchronized(lock) {
+        cachedVault = null
+        readVault()
+        if (!vaultLoadFailed) {
+            _vaultErrorFlow.value = null
+            _settingsFlow.value = cachedVault?.settings ?: AppSettings()
+            return true
+        }
+        false
+    }
 
     private fun readVault(): SecureVaultState = synchronized(lock) {
-        if (!vaultFile.exists()) return SecureVaultState()
+        cachedVault?.let { return it }
+        if (!vaultFile.exists()) {
+            vaultLoadFailed = false
+            _vaultErrorFlow.value = null
+            diagnosticLogger?.updateStates(keystoreVaultState = "KEYSTORE_NEW")
+            return SecureVaultState().also { cachedVault = it }
+        }
         return runCatching {
             val encrypted = vaultFile.readBytes()
             val plain = masterCipher.decrypt(encrypted)
@@ -141,21 +192,71 @@ class SecurePrefsStore(
             } finally {
                 plain.fill(0)
             }
-        }.getOrElse {
+        }.onSuccess { loaded ->
+            vaultLoadFailed = false
+            _vaultErrorFlow.value = null
+            diagnosticLogger?.updateStates(keystoreVaultState = "KEYSTORE_OK")
+            cachedVault = loaded
+        }.getOrElse { err ->
+            // Fail closed in-memory so transient AndroidKeyStore IPC outages never clobber valid encrypted keys on disk.
+            vaultLoadFailed = true
+            _vaultErrorFlow.value =
+                "Не удалось расшифровать защищённое хранилище Android Keystore (${err.javaClass.simpleName}). " +
+                    "Существующие ключи на диске сохранены без перезаписи."
+            diagnosticLogger?.updateStates(keystoreVaultState = "KEYSTORE_ERROR")
+            diagnosticLogger?.record(
+                level = DiagnosticLevel.ERROR,
+                component = DiagnosticComponent.STORAGE,
+                eventId = DiagnosticEventId.KEYSTORE_ERROR,
+                operation = "READ_VAULT",
+                result = DiagnosticResult.FAILURE,
+                errorCode = DiagnosticPrivacyFilter.sanitizeToken(err.javaClass.simpleName),
+            )
             SecureVaultState()
         }
     }
 
-    private fun writeVault(state: SecureVaultState) = synchronized(lock) {
+    private fun writeVault(state: SecureVaultState): Boolean = synchronized(lock) {
+        if (vaultLoadFailed && vaultFile.exists()) {
+            return false
+        }
         val raw = json.encodeToString(state).toByteArray(Charsets.UTF_8)
-        val encrypted = masterCipher.encrypt(raw)
+        val encrypted = try {
+            masterCipher.encrypt(raw)
+        } catch (err: Throwable) {
+            raw.fill(0)
+            _vaultErrorFlow.value = "Ошибка записи в Android Keystore (${err.javaClass.simpleName})."
+            diagnosticLogger?.updateStates(keystoreVaultState = "KEYSTORE_ERROR")
+            diagnosticLogger?.record(
+                level = DiagnosticLevel.ERROR,
+                component = DiagnosticComponent.STORAGE,
+                eventId = DiagnosticEventId.KEYSTORE_ERROR,
+                operation = "WRITE_VAULT",
+                result = DiagnosticResult.FAILURE,
+                errorCode = DiagnosticPrivacyFilter.sanitizeToken(err.javaClass.simpleName),
+            )
+            throw err
+        }
         raw.fill(0)
         val tmp = File(context.filesDir, "$fileName.tmp")
+        if (tmp.exists()) tmp.delete()
+        tmp.createNewFile()
+        dev.together.p2p.tor.TorFilePermissions.restrictOwnerOnly(tmp, isDir = false)
         tmp.writeBytes(encrypted)
+        dev.together.p2p.tor.TorFilePermissions.restrictOwnerOnly(tmp, isDir = false)
         if (!tmp.renameTo(vaultFile)) {
+            if (!vaultFile.exists()) vaultFile.createNewFile()
+            dev.together.p2p.tor.TorFilePermissions.restrictOwnerOnly(vaultFile, isDir = false)
             vaultFile.writeBytes(encrypted)
             tmp.delete()
         }
+        dev.together.p2p.tor.TorFilePermissions.restrictOwnerOnly(vaultFile, isDir = false)
+        encrypted.fill(0)
+        vaultLoadFailed = false
+        _vaultErrorFlow.value = null
+        diagnosticLogger?.updateStates(keystoreVaultState = "KEYSTORE_OK")
+        cachedVault = state
+        return true
     }
 
     fun saveIdentityKeys(identity: IdentityKeys, clientAuth: ClientAuthKeyPair) = synchronized(lock) {
@@ -185,48 +286,84 @@ class SecurePrefsStore(
         )
     }
 
-    fun savePairConfig(config: PairConfig) = synchronized(lock) {
+    fun savePairConfig(config: PairConfig): Boolean = synchronized(lock) {
         writeVault(readVault().copy(pairConfig = config))
     }
 
-    fun loadPairConfig(): PairConfig? = readVault().pairConfig
+    fun loadPairConfig(): PairConfig? = readVault().pairConfig?.let {
+        it.copy(
+            partnerIdentityX25519Pub = it.partnerIdentityX25519Pub.copyOf(),
+            partnerIdentityEd25519Pub = it.partnerIdentityEd25519Pub.copyOf(),
+            partnerClientAuthX25519Pub = it.partnerClientAuthX25519Pub.copyOf(),
+            pairRootSecret = it.pairRootSecret.copyOf(),
+        )
+    }
 
-    fun clearPairConfig() = synchronized(lock) {
-        writeVault(readVault().copy(pairConfig = null))
+    fun saveIdentityKeysSafely(identity: IdentityKeys, clientAuth: ClientAuthKeyPair): Boolean = synchronized(lock) {
+        readVault()
+        if (vaultLoadFailed && vaultFile.exists()) return@synchronized false
+        saveIdentityKeys(identity, clientAuth)
+        true
+    }
+
+    fun clearPairConfig(): Boolean = synchronized(lock) {
+        val current = readVault()
+        if (vaultLoadFailed && vaultFile.exists()) return@synchronized false
+        current.pairConfig?.zeroize()
+        writeVault(current.copy(pairConfig = null))
     }
 
     fun getOrCreatePendingSelfNonce(): ByteArray = synchronized(lock) {
         val v = readVault()
+        if (vaultLoadFailed && vaultFile.exists()) {
+            throw IllegalStateException("Vault is locked due to Keystore read failure")
+        }
         v.pendingSelfNonceB64?.let { return Base64.getDecoder().decode(it) }
         val bytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        writeVault(v.copy(pendingSelfNonceB64 = Base64.getEncoder().encodeToString(bytes)))
+        if (!writeVault(v.copy(pendingSelfNonceB64 = Base64.getEncoder().encodeToString(bytes)))) {
+            throw IllegalStateException("Vault write rejected")
+        }
         bytes
     }
 
     fun rotatePendingSelfNonce(): ByteArray = synchronized(lock) {
         val v = readVault()
+        if (vaultLoadFailed && vaultFile.exists()) {
+            throw IllegalStateException("Vault is locked due to Keystore read failure")
+        }
         val bytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        writeVault(v.copy(pendingSelfNonceB64 = Base64.getEncoder().encodeToString(bytes)))
+        if (!writeVault(v.copy(pendingSelfNonceB64 = Base64.getEncoder().encodeToString(bytes)))) {
+            throw IllegalStateException("Vault write rejected")
+        }
         bytes
     }
 
-    fun clearPendingSelfNonce() = synchronized(lock) {
+    fun clearPendingSelfNonce(): Boolean = synchronized(lock) {
         val v = readVault()
         if (v.pendingSelfNonceB64 != null) {
             writeVault(v.copy(pendingSelfNonceB64 = null))
+        } else {
+            !(vaultLoadFailed && vaultFile.exists())
         }
     }
 
-    fun saveProfile(profile: SelfProfile) = synchronized(lock) {
+    fun saveProfile(profile: SelfProfile): Boolean = synchronized(lock) {
         writeVault(readVault().copy(profile = profile))
     }
 
     fun loadProfile(): SelfProfile = readVault().profile
 
-    fun saveSettings(settings: AppSettings) = synchronized(lock) {
-        writeVault(readVault().copy(settings = settings))
+    fun saveSettings(settings: AppSettings): Boolean = synchronized(lock) {
+        if (!writeVault(readVault().copy(settings = settings))) {
+            return@synchronized false
+        }
         _settingsFlow.value = settings
+        true
     }
+
+    fun encryptAuxiliaryBytes(plaintext: ByteArray): ByteArray = masterCipher.encrypt(plaintext)
+
+    fun decryptAuxiliaryBytes(blob: ByteArray): ByteArray = masterCipher.decrypt(blob)
 
     fun loadSettings(): AppSettings = readVault().settings
 
@@ -234,8 +371,25 @@ class SecurePrefsStore(
     private var flushedSeqLimit: Long = -1L
 
     fun nextSeqId(): Long = synchronized(lock) {
+        if (vaultLoadFailed && vaultFile.exists()) {
+            // Avoid colliding with seqId 1, 2, ... on existing encrypted DB rows when vault is temporarily locked
+            if (nextSeqCursor <= 0L) {
+                nextSeqCursor = System.currentTimeMillis() * 1_000L
+            }
+            val seq = nextSeqCursor
+            nextSeqCursor = seq + 1L
+            return@synchronized seq
+        }
         if (nextSeqCursor <= 0L || nextSeqCursor >= flushedSeqLimit) {
             val v = readVault()
+            if (vaultLoadFailed && vaultFile.exists()) {
+                if (nextSeqCursor <= 0L) {
+                    nextSeqCursor = System.currentTimeMillis() * 1_000L
+                }
+                val seq = nextSeqCursor
+                nextSeqCursor = seq + 1L
+                return@synchronized seq
+            }
             val base = v.nextSeqId.coerceAtLeast(1L)
             val newLimit = base + SEQ_BLOCK_SIZE
             writeVault(v.copy(nextSeqId = newLimit))
@@ -249,6 +403,9 @@ class SecurePrefsStore(
 
     fun getOrCreateDbPassphrase(): ByteArray = synchronized(lock) {
         val v = readVault()
+        if (vaultLoadFailed && vaultFile.exists()) {
+            throw IllegalStateException("Android Keystore vault unavailable: refusing ephemeral DB passphrase")
+        }
         if (v.dbPassphraseB64 != null) {
             return Base64.getDecoder().decode(v.dbPassphraseB64)
         }
@@ -262,10 +419,18 @@ class SecurePrefsStore(
         runCatching { db?.outboxDao()?.clear() }
         runCatching { db?.movementHistoryDao()?.clearAll() }
         runCatching { db?.historySyncDao()?.clear() }
+        runCatching { db?.sharedPlaceDao()?.clear() }
+        runCatching { db?.openHelper?.writableDatabase?.query("PRAGMA wal_checkpoint(TRUNCATE)")?.close() }
+        runCatching { db?.openHelper?.writableDatabase?.execSQL("VACUUM") }
         runCatching { db?.close() }
         synchronized(lock) {
+            cachedVault?.pairConfig?.zeroize()
+            cachedVault = null
+            vaultLoadFailed = false
+            _vaultErrorFlow.value = null
             nextSeqCursor = -1L
             flushedSeqLimit = -1L
+            runCatching { dev.together.p2p.map.MapTileCacheProvider.resetAndDelete(appContext) }
             runCatching { appContext.deleteDatabase(AppDatabase.DB_NAME) }
             val dbFile = appContext.getDatabasePath(AppDatabase.DB_NAME)
             listOf(
@@ -282,13 +447,20 @@ class SecurePrefsStore(
             File(appContext.filesDir, "$fileName.tmp").delete()
             File(appContext.filesDir, "self_avatar.webp").delete()
             File(appContext.filesDir, "partner_avatar.webp").delete()
+            File(appContext.filesDir, "self_avatar.enc").delete()
+            File(appContext.filesDir, "partner_avatar.enc").delete()
             File(appContext.filesDir, "hs_v3").deleteRecursively()
             File(appContext.filesDir, "hs_client_auth").deleteRecursively()
+            File(appContext.filesDir, "tor_sock").deleteRecursively()
             File(appContext.filesDir, "pt_state").deleteRecursively()
-            File(appContext.filesDir, "mbgl-offline.db").delete()
+            File(appContext.filesDir, "diagnostics").deleteRecursively()
+            listOf("", "-wal", "-shm", "-journal").forEach { suffix ->
+                File(appContext.filesDir, "mbgl-offline.db$suffix").delete()
+            }
             appContext.cacheDir.listFiles()?.forEach { runCatching { it.deleteRecursively() } }
             runCatching { appContext.getDir("TorService", Context.MODE_PRIVATE).deleteRecursively() }
             runCatching { masterCipher.deleteKey() }
+            diagnosticLogger?.clearLogs()
             _settingsFlow.value = AppSettings()
         }
     }

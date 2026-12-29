@@ -6,13 +6,13 @@
     android:background="@drawable/bg_widget_card"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:padding="12dp">
+    android:padding="10dp">
 
     <ImageView
         android:id="@+id/widget_avatar"
         android:layout_width="50dp"
         android:layout_height="50dp"
-        android:contentDescription="Партнёр"
+        android:contentDescription="@string/widget_avatar_desc"
         android:scaleType="centerCrop" />
 
     <LinearLayout
@@ -31,12 +31,13 @@
 
             <TextView
                 android:id="@+id/widget_name"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:text="Для двоих"
-                android:textColor="#2A1520"
+                android:text="@string/widget_default_title"
+                android:textColor="@color/widget_card_text_primary"
                 android:textSize="15sp"
                 android:textStyle="bold" />
 
@@ -47,7 +48,7 @@
                 android:layout_marginStart="6dp"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:textColor="#BE123C"
+                android:textColor="@color/widget_card_text_days"
                 android:textSize="11sp"
                 android:textStyle="bold"
                 android:visibility="gone" />
@@ -59,8 +60,8 @@
             android:layout_height="wrap_content"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="Откройте приложение"
-            android:textColor="#E11D48"
+            android:text="@string/widget_default_subtitle"
+            android:textColor="@color/widget_card_text_accent"
             android:textSize="13sp"
             android:textStyle="bold" />
 
@@ -70,7 +71,7 @@
             android:layout_height="wrap_content"
             android:ellipsize="end"
             android:maxLines="1"
-            android:textColor="#6B4D57"
+            android:textColor="@color/widget_card_text_secondary"
             android:textSize="11sp"
             android:visibility="gone" />
 
@@ -80,8 +81,8 @@
             android:layout_height="wrap_content"
             android:ellipsize="end"
             android:maxLines="1"
-            android:textColor="#7D626C"
-            android:textSize="10sp"
+            android:textColor="@color/widget_card_text_muted"
+            android:textSize="12sp"
             android:visibility="gone" />
     </LinearLayout>
 
@@ -93,7 +94,7 @@
         android:clickable="true"
         android:focusable="true"
         android:gravity="center"
-        android:text="❤️"
+        android:text="@string/widget_heart_symbol"
         android:textColor="#FFFFFF"
         android:textSize="18sp" />
 

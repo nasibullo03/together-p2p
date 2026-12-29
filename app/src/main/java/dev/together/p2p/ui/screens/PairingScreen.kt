@@ -5,7 +5,9 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.os.Build
 import android.os.PersistableBundle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -26,6 +28,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -43,9 +46,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
@@ -57,6 +65,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import dev.together.p2p.ui.AppUiState
 import dev.together.p2p.ui.PairingStep
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -70,11 +80,15 @@ fun PairingScreen(
     onConfirmSasMatch: () -> Unit,
     onResetPairing: () -> Unit,
     modifier: Modifier = Modifier,
+    onScheduleClipboardClear: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var partnerUriInput by remember { mutableStateOf("") }
     var showScanner by remember { mutableStateOf(false) }
     var copiedFeedback by remember { mutableStateOf(false) }
+    var clipboardCountdownSec by remember { mutableIntStateOf(0) }
+    var showShareConfirm by remember { mutableStateOf(false) }
     var cameraDeniedHint by remember { mutableStateOf(false) }
     var confirmResetPair by remember { mutableStateOf(false) }
 
@@ -87,6 +101,37 @@ fun PairingScreen(
         } else {
             cameraDeniedHint = true
         }
+    }
+
+    if (showShareConfirm) {
+        AlertDialog(
+            onDismissRequest = { showShareConfirm = false },
+            title = { Text("Поделиться кодом пары?") },
+            text = {
+                Text("Ссылка tg2p://pair даёт право запросить сопряжение с вашим устройством. Пересылайте её только лично партнёру.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showShareConfirm = false
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, state.selfPairUri)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        runCatching {
+                            context.startActivity(Intent.createChooser(sendIntent, "Отправить код пары").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        }
+                        onMarkSelfCodeShared()
+                    },
+                ) {
+                    Text("Отправить")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showShareConfirm = false }) { Text("Отмена") }
+            },
+        )
     }
 
     if (confirmResetPair) {
@@ -125,8 +170,10 @@ fun PairingScreen(
         return
     }
 
-    val qrBitmap = remember(state.selfPairUri) {
-        QrUtils.generateQrBitmap(state.selfPairUri, sizePx = 512)
+    val qrBitmap by produceState<Bitmap?>(initialValue = null, state.selfPairUri) {
+        value = withContext(Dispatchers.IO) {
+            QrUtils.generateQrBitmap(state.selfPairUri, sizePx = 512)
+        }
     }
 
     Scaffold(
@@ -186,9 +233,10 @@ fun PairingScreen(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        if (qrBitmap != null) {
+                        val qr = qrBitmap
+                        if (qr != null) {
                             Image(
-                                bitmap = qrBitmap.asImageBitmap(),
+                                bitmap = qr.asImageBitmap(),
                                 contentDescription = "Ваш QR-код пары",
                                 modifier = Modifier.size(200.dp),
                             )
@@ -209,19 +257,44 @@ fun PairingScreen(
                                     }
                                     cm?.setPrimaryClip(clip)
                                     copiedFeedback = true
+                                    clipboardCountdownSec = 60
                                     onMarkSelfCodeShared()
+                                    val expectedCopied = state.selfPairUri
+                                    onScheduleClipboardClear(expectedCopied)
+                                    scope.launch {
+                                        for (rem in 59 downTo 0) {
+                                            delay(1_000L)
+                                            clipboardCountdownSec = rem
+                                        }
+                                        copiedFeedback = false
+                                        clipboardCountdownSec = 0
+                                    }
                                 },
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Text(if (copiedFeedback) " Скопировано" else " Скопировать код")
+                                Text(if (copiedFeedback) " Скопировано" else " Копировать")
                             }
                             OutlinedButton(
-                                onClick = onMarkSelfCodeShared,
+                                onClick = { showShareConfirm = true },
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text("Партнёр отсканировал")
+                                Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Text(" Поделиться")
                             }
+                        }
+                        if (clipboardCountdownSec > 0) {
+                            Text(
+                                text = "Буфер обмена очистится автоматически через $clipboardCountdownSec с",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onMarkSelfCodeShared,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Партнёр уже отсканировал мой QR")
                         }
                         if (state.selfCodeShared) {
                             Row(

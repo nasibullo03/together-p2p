@@ -3,10 +3,13 @@ package dev.together.p2p.storage
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
-import android.media.ExifInterface
+import androidx.core.graphics.scale
+import androidx.exifinterface.media.ExifInterface
 import android.os.Build
+import dev.together.p2p.crypto.KeyStoreWrapper
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.security.MessageDigest
 
 data class ProcessedAvatar(
@@ -54,7 +57,7 @@ object AvatarProcessor {
         val yOffset = (decoded.height - side) / 2
         val cropped = Bitmap.createBitmap(decoded, xOffset, yOffset, side, side)
         val scaled = if (side > maxDimPx) {
-            Bitmap.createScaledBitmap(cropped, maxDimPx, maxDimPx, true)
+            cropped.scale(maxDimPx, maxDimPx)
         } else {
             cropped
         }
@@ -95,6 +98,113 @@ object AvatarProcessor {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
         return opts.outWidth in 1..2048 && opts.outHeight in 1..2048
+    }
+
+    /**
+     * Fully decodes an incoming partner avatar's pixels (not bounds-only) and re-encodes
+     * into a stripped WebP image so embedded EXIF or trailing polyglot bytes are dropped.
+     */
+    fun sanitizeIncomingToCleanWebp(bytes: ByteArray, maxDimPx: Int = 256, maxBytes: Int = 262_144): ByteArray? {
+        if (!isDecodableImage(bytes)) return null
+        return runCatching {
+            processToWebpCleanExif(bytes, maxDimPx = maxDimPx, maxBytes = maxBytes).bytes
+        }.getOrNull()
+    }
+
+    private val ENCRYPTED_MAGIC = byteArrayOf('T'.code.toByte(), 'G'.code.toByte(), 'A'.code.toByte(), 1)
+
+    fun writeEncryptedAvatar(
+        target: File,
+        cleanWebpBytes: ByteArray,
+        encrypt: (ByteArray) -> ByteArray = KeyStoreWrapper::encrypt,
+    ) {
+        val cipherBlob = encrypt(cleanWebpBytes)
+        val payload = ByteArray(ENCRYPTED_MAGIC.size + cipherBlob.size)
+        System.arraycopy(ENCRYPTED_MAGIC, 0, payload, 0, ENCRYPTED_MAGIC.size)
+        System.arraycopy(cipherBlob, 0, payload, ENCRYPTED_MAGIC.size, cipherBlob.size)
+        writeAtomicOwnerOnly(target, payload)
+        cipherBlob.fill(0)
+        payload.fill(0)
+    }
+
+    fun readAvatarPlainBytes(
+        file: File,
+        decrypt: (ByteArray) -> ByteArray = KeyStoreWrapper::decrypt,
+    ): ByteArray? {
+        if (!file.exists() || file.length() <= 0L) return null
+        val raw = runCatching { file.readBytes() }.getOrNull() ?: return null
+        if (raw.size > ENCRYPTED_MAGIC.size &&
+            raw[0] == ENCRYPTED_MAGIC[0] &&
+            raw[1] == ENCRYPTED_MAGIC[1] &&
+            raw[2] == ENCRYPTED_MAGIC[2] &&
+            raw[3] == ENCRYPTED_MAGIC[3]
+        ) {
+            return runCatching { decrypt(raw.copyOfRange(ENCRYPTED_MAGIC.size, raw.size)) }.getOrNull()
+        }
+        return raw
+    }
+
+    fun decodeAvatarBitmap(
+        path: String?,
+        reqSize: Int? = null,
+        decrypt: (ByteArray) -> ByteArray = KeyStoreWrapper::decrypt,
+    ): Bitmap? {
+        if (path.isNullOrBlank()) return null
+        val plain = readAvatarPlainBytes(File(path), decrypt) ?: return null
+        return runCatching {
+            if (reqSize == null || reqSize <= 0) {
+                BitmapFactory.decodeByteArray(plain, 0, plain.size)
+            } else {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(plain, 0, plain.size, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+                val minDim = minOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+                var sample = 1
+                while ((minDim / (sample * 2)) >= reqSize) {
+                    sample *= 2
+                }
+                BitmapFactory.Options().apply { inSampleSize = sample }.let { opts ->
+                    BitmapFactory.decodeByteArray(plain, 0, plain.size, opts)
+                }
+            }
+        }.getOrNull()
+    }
+
+    fun writeAtomicOwnerOnly(target: File, bytes: ByteArray) {
+        target.parentFile?.let { parent ->
+            if (!parent.exists()) parent.mkdirs()
+            runCatching {
+                parent.setReadable(false, false)
+                parent.setReadable(true, true)
+                parent.setWritable(false, false)
+                parent.setWritable(true, true)
+                parent.setExecutable(false, false)
+                parent.setExecutable(true, true)
+            }
+        }
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        if (tmp.exists()) tmp.delete()
+        tmp.createNewFile()
+        restrictFileOwnerOnly(tmp)
+        tmp.writeBytes(bytes)
+        restrictFileOwnerOnly(tmp)
+        if (!tmp.renameTo(target)) {
+            if (!target.exists()) target.createNewFile()
+            restrictFileOwnerOnly(target)
+            target.writeBytes(bytes)
+            tmp.delete()
+        }
+        restrictFileOwnerOnly(target)
+    }
+
+    private fun restrictFileOwnerOnly(file: File) {
+        runCatching {
+            file.setReadable(false, false)
+            file.setReadable(true, true)
+            file.setWritable(false, false)
+            file.setWritable(true, true)
+            file.setExecutable(false, false)
+        }
     }
 
     private fun computeSha256Hex(bytes: ByteArray): String =

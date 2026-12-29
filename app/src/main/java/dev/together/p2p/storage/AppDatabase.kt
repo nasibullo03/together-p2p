@@ -6,6 +6,12 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import dev.together.p2p.diagnostics.DiagnosticComponent
+import dev.together.p2p.diagnostics.DiagnosticEventId
+import dev.together.p2p.diagnostics.DiagnosticLevel
+import dev.together.p2p.diagnostics.DiagnosticLogger
+import dev.together.p2p.diagnostics.DiagnosticPrivacyFilter
+import dev.together.p2p.diagnostics.DiagnosticResult
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 
 @Database(
@@ -117,8 +123,25 @@ abstract class AppDatabase : RoomDatabase() {
 
         const val DB_NAME = "together_encrypted.db"
 
-        fun createEncrypted(context: Context, passphraseBytes: ByteArray): AppDatabase {
-            System.loadLibrary("sqlcipher")
+        fun createEncrypted(
+            context: Context,
+            passphraseBytes: ByteArray,
+            diagnosticLogger: DiagnosticLogger? = null,
+        ): AppDatabase {
+            try {
+                System.loadLibrary("sqlcipher")
+            } catch (err: Throwable) {
+                diagnosticLogger?.updateStates(databaseState = "SQLCIPHER_LOAD_ERROR")
+                diagnosticLogger?.record(
+                    level = DiagnosticLevel.ERROR,
+                    component = DiagnosticComponent.STORAGE,
+                    eventId = DiagnosticEventId.SQLCIPHER_ERROR,
+                    operation = "LOAD_SQLCIPHER",
+                    result = DiagnosticResult.FAILURE,
+                    errorCode = DiagnosticPrivacyFilter.sanitizeToken(err.javaClass.simpleName),
+                )
+                throw err
+            }
             val factory = SupportOpenHelperFactory(passphraseBytes)
             return Room.databaseBuilder(
                 context.applicationContext,
@@ -127,6 +150,23 @@ abstract class AppDatabase : RoomDatabase() {
             )
                 .openHelperFactory(factory)
                 .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addCallback(
+                    object : Callback() {
+                        override fun onOpen(db: SupportSQLiteDatabase) {
+                            super.onOpen(db)
+                            runCatching { db.query("PRAGMA secure_delete = ON").close() }
+                            runCatching { db.query("PRAGMA cipher_memory_security = ON").close() }
+                            diagnosticLogger?.updateStates(databaseState = "SQLCIPHER_OPEN")
+                            diagnosticLogger?.record(
+                                level = DiagnosticLevel.INFO,
+                                component = DiagnosticComponent.STORAGE,
+                                eventId = DiagnosticEventId.DATABASE_STATE_CHANGED,
+                                operation = "OPEN_ENCRYPTED_DB",
+                                result = DiagnosticResult.SUCCESS,
+                            )
+                        }
+                    }
+                )
                 .build()
         }
 

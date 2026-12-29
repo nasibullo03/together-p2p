@@ -12,8 +12,13 @@ object FrameCodec {
     private val random = SecureRandom()
     private val BUCKETS = intArrayOf(512, 2048, 16384)
     const val DEFAULT_MAX_FRAME_BYTES = 1_048_576
+    const val NOISE_FRAME_OVERHEAD_BYTES = 24
+    const val MAX_PLAINTEXT_PAYLOAD_BYTES = DEFAULT_MAX_FRAME_BYTES - 16_384 - 4
 
     fun padToBucket(payload: ByteArray): ByteArray {
+        require(payload.size <= MAX_PLAINTEXT_PAYLOAD_BYTES) {
+            "Plaintext payload ${payload.size} exceeds max ${MAX_PLAINTEXT_PAYLOAD_BYTES}"
+        }
         val needed = 4 + payload.size
         val bucketSize = BUCKETS.firstOrNull { it >= needed }
             ?: (((needed + 16383) / 16384) * 16384)

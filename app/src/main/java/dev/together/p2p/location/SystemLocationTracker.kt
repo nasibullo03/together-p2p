@@ -11,11 +11,14 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import dev.together.p2p.diagnostics.DiagnosticPrivacyFilter
 import dev.together.p2p.location.SharedLocationEngine.Companion.toRawSample
 import dev.together.p2p.protocol.ActivityState
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 data class BatterySnapshot(
@@ -32,9 +35,12 @@ data class BatterySnapshot(
 class SystemLocationTracker(
     private val context: Context,
     private val onLocation: (Location) -> Unit,
+    private val onProviderError: ((provider: String, sanitizedReason: String) -> Unit)? = null,
 ) {
     private val locationManager =
         context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+
+    private val trackerLock = Any()
 
     @Volatile
     private var listening = false
@@ -49,6 +55,7 @@ class SystemLocationTracker(
     private var lastReportedLocation: Location? = null
 
     private val activeFreshCancel = AtomicReference<CancellationSignal?>(null)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val listener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
@@ -60,46 +67,66 @@ class SystemLocationTracker(
         @Deprecated("Deprecated in Android API")
         override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
         override fun onProviderEnabled(provider: String) {
-            if (listening && activeIntervalMs > 0L && activeDistanceM >= 0f) {
-                val interval = activeIntervalMs
-                val dist = activeDistanceM
-                listening = false
-                start(interval, dist)
+            val (shouldRestart, interval, dist) = synchronized(trackerLock) {
+                Triple(listening && activeIntervalMs > 0L && activeDistanceM >= 0f, activeIntervalMs, activeDistanceM)
+            }
+            if (shouldRestart) {
+                start(interval, dist, forceRestart = true)
             }
         }
         override fun onProviderDisabled(provider: String) = Unit
     }
 
     @SuppressLint("MissingPermission")
-    fun start(intervalMs: Long, minDistanceMeters: Float) {
-        if (listening && activeIntervalMs == intervalMs && activeDistanceM == minDistanceMeters) {
-            return
-        }
-        stop()
-        activeIntervalMs = intervalMs
-        activeDistanceM = minDistanceMeters
-        val providers = selectProviders()
-        if (providers.isEmpty()) {
-            Log.w(TAG, "No enabled location providers")
-            return
-        }
-        for (provider in providers) {
-            runCatching {
-                locationManager.requestLocationUpdates(
-                    provider,
-                    intervalMs.coerceAtLeast(3_000L),
-                    minDistanceMeters.coerceAtLeast(0f),
-                    listener,
-                    Looper.getMainLooper(),
-                )
-            }.onFailure { err ->
-                Log.w(TAG, "Failed requesting updates from $provider: ${err.message}")
+    fun start(intervalMs: Long, minDistanceMeters: Float, forceRestart: Boolean = false) {
+        synchronized(trackerLock) {
+            if (!forceRestart && listening && activeIntervalMs == intervalMs && activeDistanceM == minDistanceMeters) {
+                return
+            }
+            stopLocked()
+            val providers = selectProviders()
+            if (providers.isEmpty()) {
+                Log.w(TAG, "No enabled location providers")
+                onProviderError?.invoke("none", "NO_ENABLED_PROVIDERS")
+                return
+            }
+            var subscribed = 0
+            for (provider in providers) {
+                runCatching {
+                    locationManager.requestLocationUpdates(
+                        provider,
+                        intervalMs.coerceAtLeast(3_000L),
+                        minDistanceMeters.coerceAtLeast(0f),
+                        listener,
+                        Looper.getMainLooper(),
+                    )
+                }.onSuccess {
+                    subscribed++
+                }.onFailure { err ->
+                    val safeErr = DiagnosticPrivacyFilter.sanitizeText(err.message ?: err.javaClass.simpleName)
+                    Log.w(TAG, "Failed requesting updates from $provider: $safeErr")
+                    onProviderError?.invoke(provider, safeErr)
+                }
+            }
+            if (subscribed > 0) {
+                activeIntervalMs = intervalMs
+                activeDistanceM = minDistanceMeters
+                listening = true
+            } else {
+                activeIntervalMs = -1L
+                activeDistanceM = -1f
+                listening = false
             }
         }
-        listening = true
     }
 
     fun stop() {
+        synchronized(trackerLock) {
+            stopLocked()
+        }
+    }
+
+    private fun stopLocked() {
         if (!listening) return
         runCatching { locationManager.removeUpdates(listener) }
         listening = false
@@ -109,7 +136,7 @@ class SystemLocationTracker(
 
     @SuppressLint("MissingPermission")
     fun requestFreshFix(onFix: (Location) -> Unit) {
-        val providers = selectProviders()
+        val providers = selectProviders(includeAllEnabled = true)
         if (providers.isEmpty()) return
 
         val cancelSignal = CancellationSignal()
@@ -131,10 +158,10 @@ class SystemLocationTracker(
             val fallbackSignal = CancellationSignal().also { perProviderSignals += it }
             requestSingleFromProvider(fallback, fallbackSignal) { loc ->
                 val current = lastReportedLocation
-                val recentGps = current != null &&
-                    current.provider == LocationManager.GPS_PROVIDER &&
+                val recentPrimary = current != null &&
+                    (current.provider == primary || current.provider == LocationManager.GPS_PROVIDER) &&
                     (SystemClock.elapsedRealtimeNanos() - current.elapsedRealtimeNanos) < 15_000_000_000L
-                if (!recentGps || (loc.hasAccuracy() && loc.accuracy <= 25f)) {
+                if (!recentPrimary || (loc.hasAccuracy() && loc.accuracy <= 25f)) {
                     lastReportedLocation = loc
                     onFix(loc)
                 }
@@ -142,6 +169,53 @@ class SystemLocationTracker(
         }
         cancelSignal.setOnCancelListener {
             perProviderSignals.forEach { it.cancel() }
+        }
+    }
+
+    /**
+     * Isolated one-shot fix request that cannot be cancelled by foreground/dutyLoop refreshes
+     * and guarantees invoking [onComplete] exactly once even on failure or timeout.
+     */
+    @SuppressLint("MissingPermission")
+    fun requestOneShotFix(timeoutMs: Long = 10_000L, onComplete: (Location?) -> Unit) {
+        val providers = selectProviders(includeAllEnabled = true)
+        if (providers.isEmpty()) {
+            onComplete(null)
+            return
+        }
+        val completed = AtomicBoolean(false)
+        val perProviderSignals = mutableListOf<CancellationSignal>()
+        lateinit var timeoutRunnable: Runnable
+
+        fun finish(loc: Location?) {
+            if (completed.compareAndSet(false, true)) {
+                mainHandler.removeCallbacks(timeoutRunnable)
+                perProviderSignals.forEach { it.cancel() }
+                onComplete(loc)
+            }
+        }
+
+        timeoutRunnable = Runnable { finish(null) }
+        mainHandler.postDelayed(timeoutRunnable, timeoutMs.coerceIn(1_000L, 15_000L))
+
+        val primary = when {
+            LocationManager.GPS_PROVIDER in providers -> LocationManager.GPS_PROVIDER
+            else -> providers.first()
+        }
+        val primarySignal = CancellationSignal().also { perProviderSignals += it }
+        requestSingleFromProvider(primary, primarySignal) { loc ->
+            lastReportedLocation = loc
+            finish(loc)
+        }
+        val fallback = providers.firstOrNull { it != primary }
+        if (fallback != null) {
+            val fallbackSignal = CancellationSignal().also { perProviderSignals += it }
+            requestSingleFromProvider(fallback, fallbackSignal) { loc ->
+                if (!completed.get()) {
+                    lastReportedLocation = loc
+                    finish(loc)
+                }
+            }
         }
     }
 
@@ -163,7 +237,9 @@ class SystemLocationTracker(
                     }
                 }
             }.onFailure { err ->
-                Log.w(TAG, "getCurrentLocation($provider) failed: ${err.message}")
+                val safeErr = DiagnosticPrivacyFilter.sanitizeText(err.message ?: err.javaClass.simpleName)
+                Log.w(TAG, "getCurrentLocation($provider) failed: $safeErr")
+                onProviderError?.invoke(provider, safeErr)
             }
         } else {
             val singleListener = object : LocationListener {
@@ -186,14 +262,16 @@ class SystemLocationTracker(
                 @Suppress("DEPRECATION")
                 locationManager.requestSingleUpdate(provider, singleListener, Looper.getMainLooper())
             }.onFailure { err ->
-                Log.w(TAG, "requestSingleUpdate($provider) failed: ${err.message}")
+                val safeErr = DiagnosticPrivacyFilter.sanitizeText(err.message ?: err.javaClass.simpleName)
+                Log.w(TAG, "requestSingleUpdate($provider) failed: $safeErr")
+                onProviderError?.invoke(provider, safeErr)
             }
         }
     }
 
     @SuppressLint("MissingPermission")
     fun getBestLastKnownLocation(): Location? {
-        val candidates = selectProviders()
+        val candidates = selectProviders(includeAllEnabled = true)
             .mapNotNull { runCatching { locationManager.getLastKnownLocation(it) }.getOrNull() }
         if (candidates.isEmpty()) return null
         val samples = candidates.map { it.toRawSample() }
@@ -230,13 +308,15 @@ class SystemLocationTracker(
         }
     }
 
-    private fun selectProviders(): List<String> {
+    private fun selectProviders(includeAllEnabled: Boolean = false): List<String> {
         val list = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching {
-                if (locationManager.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
-                    list.add(LocationManager.FUSED_PROVIDER)
-                }
+            val hasFused = runCatching {
+                locationManager.isProviderEnabled(LocationManager.FUSED_PROVIDER)
+            }.getOrDefault(false)
+            if (hasFused) {
+                list.add(LocationManager.FUSED_PROVIDER)
+                if (!includeAllEnabled) return list
             }
         }
         runCatching {

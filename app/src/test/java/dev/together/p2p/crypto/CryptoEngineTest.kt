@@ -82,7 +82,7 @@ class CryptoEngineTest {
         val clientAuth = CryptoEngine.generateClientAuthKeyPair()
         val onion = CryptoEngine.ed25519SeedToTorV3Address(id.ed25519PrivateSeed)
         val bundle = PairBundle(
-            version = 1,
+            version = PairingCodec.CURRENT_VERSION,
             identityX25519Pub = id.x25519Public,
             identityEd25519Pub = id.ed25519Public,
             clientAuthX25519Pub = clientAuth.publicKey,

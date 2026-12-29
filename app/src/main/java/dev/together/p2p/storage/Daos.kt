@@ -18,6 +18,14 @@ interface PartnerDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(state: PartnerStateEntity)
 
+    @Transaction
+    suspend fun updateSafely(transform: (PartnerStateEntity?) -> PartnerStateEntity?) {
+        val updated = transform(getPartnerState())
+        if (updated != null) {
+            upsert(updated)
+        }
+    }
+
     @Query("DELETE FROM partner_state")
     suspend fun clear()
 }
@@ -36,7 +44,7 @@ interface OutboxDao {
         items.forEach { insert(it) }
     }
 
-    @Query("SELECT * FROM outbox_queue WHERE expiresAtMs > :nowUtcMs ORDER BY createdAtMs ASC")
+    @Query("SELECT * FROM outbox_queue WHERE expiresAtMs > :nowUtcMs ORDER BY createdAtMs ASC, seqId ASC")
     suspend fun listActive(nowUtcMs: Long): List<OutboxEntity>
 
     @Query("DELETE FROM outbox_queue WHERE seqId = :seqId")
@@ -74,6 +82,33 @@ interface MovementHistoryDao {
         pendingState: Int = HistorySyncState.PENDING_SYNC,
     ): List<MovementPointEntity>
 
+    @Query(
+        """
+        SELECT * FROM movement_points
+        WHERE owner = :owner
+          AND syncState = :pendingState
+          AND (
+            timestampUtcMs > :afterTsMs
+            OR (timestampUtcMs = :afterTsMs AND sourceSeqId > :afterSeqId)
+          )
+        ORDER BY timestampUtcMs ASC, sourceSeqId ASC, id ASC
+        LIMIT :limit
+        """
+    )
+    suspend fun listPendingSyncFromCursor(
+        owner: String = HistoryOwner.SELF,
+        afterTsMs: Long = 0L,
+        afterSeqId: Long = Long.MIN_VALUE,
+        limit: Int = 120,
+        pendingState: Int = HistorySyncState.PENDING_SYNC,
+    ): List<MovementPointEntity>
+
+    @Query("SELECT * FROM movement_points WHERE owner = :owner AND timestampUtcMs > :afterTsMs ORDER BY timestampUtcMs ASC, id ASC LIMIT 1")
+    suspend fun getSuccessor(owner: String, afterTsMs: Long): MovementPointEntity?
+
+    @Query("UPDATE movement_points SET isGapBreak = 0 WHERE id = :id")
+    suspend fun clearGapBreak(id: Long)
+
     @Query("UPDATE movement_points SET syncState = :syncedState WHERE owner = :owner AND timestampUtcMs <= :upToTsMs AND syncState = :pendingState")
     suspend fun markSyncedUpTo(
         owner: String = HistoryOwner.SELF,
@@ -83,7 +118,7 @@ interface MovementHistoryDao {
     )
 
     @Query("DELETE FROM movement_points WHERE timestampUtcMs < :cutoffTsMs")
-    suspend fun deleteOlderThan(cutoffTsMs: Long)
+    suspend fun deleteOlderThan(cutoffTsMs: Long): Int
 
     @Query("DELETE FROM movement_points")
     suspend fun clearAll()
@@ -120,6 +155,12 @@ interface SharedPlaceDao {
 
     @Query("UPDATE shared_places SET isDeleted = 1, updatedAtUtcMs = :deletedAtUtcMs WHERE placeId = :placeId")
     suspend fun softDelete(placeId: String, deletedAtUtcMs: Long)
+
+    @Query("SELECT COALESCE(MAX(updatedAtUtcMs), 0) FROM shared_places")
+    suspend fun maxUpdatedAt(): Long
+
+    @Query("DELETE FROM shared_places WHERE isDeleted = 1 AND updatedAtUtcMs < :olderThanUtcMs")
+    suspend fun pruneOldTombstones(olderThanUtcMs: Long): Int
 
     @Query("DELETE FROM shared_places")
     suspend fun clear()

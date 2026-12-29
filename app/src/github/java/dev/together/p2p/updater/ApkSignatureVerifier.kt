@@ -3,7 +3,6 @@ package dev.together.p2p.updater
 import android.content.Context
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
-import android.os.Build
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
@@ -19,14 +18,22 @@ object ApkSignatureVerifier {
         context: Context,
         apkFile: File,
         expectedSha256Hex: String?,
+        requireChecksum: Boolean = true,
     ): ApkVerificationResult {
         if (!apkFile.exists() || apkFile.length() < 1024L) {
             return ApkVerificationResult.Rejected("Файл обновления не найден или повреждён")
         }
 
-        if (expectedSha256Hex != null) {
+        val normalizedSha = expectedSha256Hex?.trim()?.takeIf { it.isNotEmpty() }
+        if (requireChecksum && normalizedSha == null) {
+            return ApkVerificationResult.Rejected("Контрольная сумма SHA-256 обязательна для установки обновления")
+        }
+        if (normalizedSha != null) {
+            if (!SHA256_HEX_REGEX.matches(normalizedSha)) {
+                return ApkVerificationResult.Rejected("Некорректный формат SHA-256")
+            }
             val actualHash = sha256File(apkFile)
-            if (!actualHash.equals(expectedSha256Hex.trim(), ignoreCase = true)) {
+            if (!actualHash.equals(normalizedSha, ignoreCase = true)) {
                 return ApkVerificationResult.Rejected("Несовпадение контрольной суммы SHA-256")
             }
         }
@@ -47,62 +54,34 @@ object ApkSignatureVerifier {
             return ApkVerificationResult.Rejected("Недопустимый packageName: ${archiveInfo.packageName}")
         }
 
-        val installedVersionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            installedInfo.longVersionCode
-        } else {
-            @Suppress("DEPRECATION")
-            installedInfo.versionCode.toLong()
-        }
-        val archiveVersionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            archiveInfo.longVersionCode
-        } else {
-            @Suppress("DEPRECATION")
-            archiveInfo.versionCode.toLong()
-        }
-        if (archiveVersionCode < installedVersionCode) {
-            return ApkVerificationResult.Rejected("Загруженная версия устарела (versionCode $archiveVersionCode < $installedVersionCode)")
+        val installedVersionCode = installedInfo.longVersionCode
+        val archiveVersionCode = archiveInfo.longVersionCode
+        if (archiveVersionCode <= installedVersionCode) {
+            return ApkVerificationResult.Rejected("Загруженная версия не новее установленной (versionCode $archiveVersionCode <= $installedVersionCode)")
         }
 
         val downloadedCerts = extractSignerDigests(archiveInfo)
-        if (downloadedCerts.none { it in installedCerts }) {
+        if (downloadedCerts.isEmpty() || downloadedCerts != installedCerts) {
             return ApkVerificationResult.Rejected("Подпись APK не совпадает с ключом разработчика — установка отклонена")
         }
 
         return ApkVerificationResult.Verified
     }
 
-    @Suppress("DEPRECATION")
     private fun getInstalledPackageInfo(pm: PackageManager, pkg: String): PackageInfo? =
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
-            } else {
-                pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES)
-            }
+            pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
         }.getOrNull()
 
-    @Suppress("DEPRECATION")
     private fun getArchivePackageInfo(pm: PackageManager, apkPath: String): PackageInfo? =
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNING_CERTIFICATES)
-            } else {
-                pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNATURES)
-            }
+            pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNING_CERTIFICATES)
         }.getOrNull()
 
-    @Suppress("DEPRECATION")
     private fun extractSignerDigests(info: PackageInfo): Set<String> {
-        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val signingInfo = info.signingInfo ?: return emptySet()
-            if (signingInfo.hasMultipleSigners()) {
-                signingInfo.apkContentsSigners
-            } else {
-                signingInfo.signingCertificateHistory
-            }
-        } else {
-            info.signatures
-        } ?: return emptySet()
+        val signingInfo = info.signingInfo ?: return emptySet()
+        // Only accept current active signers; never trust historical/revoked certificates from rotation history.
+        val signatures = signingInfo.apkContentsSigners ?: return emptySet()
 
         return signatures.map { sig ->
             MessageDigest.getInstance("SHA-256")
@@ -110,6 +89,8 @@ object ApkSignatureVerifier {
                 .joinToString("") { "%02x".format(it) }
         }.toSet()
     }
+
+    private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
 
     private fun sha256File(file: File): String {
         val md = MessageDigest.getInstance("SHA-256")

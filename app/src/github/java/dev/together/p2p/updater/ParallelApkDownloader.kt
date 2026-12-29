@@ -1,12 +1,17 @@
 package dev.together.p2p.updater
 
+import dev.together.p2p.tor.TorHttpProxyConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.CacheControl
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -19,6 +24,7 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.UnknownHostException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption
@@ -64,21 +70,102 @@ class ParallelApkDownloader(
     private val minSegmentedBytes: Long = DEFAULT_MIN_SEGMENTED_BYTES,
     private val maxChunkRetries: Int = DEFAULT_MAX_CHUNK_RETRIES,
     private val progressIntervalMs: Long = DEFAULT_PROGRESS_INTERVAL_MS,
+    private val torProxyProvider: () -> TorHttpProxyConfig? = { null },
+    private val useTorProvider: () -> Boolean = { false },
 ) {
     private val ipv4FirstDns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> =
             InetAddress.getAllByName(hostname).sortedBy { it is Inet6Address }
     }
 
-    private val client = OkHttpClient.Builder()
+    private val sharedPool = ConnectionPool(maxConcurrency.coerceAtLeast(6) + 2, 2, TimeUnit.MINUTES)
+
+    private val directClient = OkHttpClient.Builder()
         .protocols(listOf(Protocol.HTTP_1_1))
         .dns(ipv4FirstDns)
-        .connectionPool(ConnectionPool(maxConcurrency.coerceAtLeast(6) + 2, 2, TimeUnit.MINUTES))
+        .connectionPool(sharedPool)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
+
+    private val torClientLock = Any()
+    private var cachedTorPair: Pair<TorHttpProxyConfig, OkHttpClient>? = null
+
+    private fun resolveClient(): OkHttpClient = if (!useTorProvider()) {
+        directClient
+    } else {
+        val proxy = torProxyProvider()
+            ?: throw IOException("Tor HTTP-прокси ещё не готов — загрузка через Tor приостановлена")
+        synchronized(torClientLock) {
+            val existing = cachedTorPair
+            if (existing != null && existing.first == proxy) {
+                existing.second
+            } else {
+                val built = OkHttpClient.Builder()
+                    .protocols(listOf(Protocol.HTTP_1_1))
+                    .dns(
+                        object : Dns {
+                            override fun lookup(hostname: String): List<InetAddress> {
+                                if (hostname == "127.0.0.1" || hostname.equals("localhost", ignoreCase = true)) {
+                                    return Dns.SYSTEM.lookup(hostname)
+                                }
+                                throw UnknownHostException("Clearnet DNS disabled during Tor APK download")
+                            }
+                        }
+                    )
+                    .connectionPool(sharedPool)
+                    .connectTimeout(25, TimeUnit.SECONDS)
+                    .readTimeout(60, TimeUnit.SECONDS)
+                    .followRedirects(true)
+                    .followSslRedirects(true)
+                    .let { proxy.applyTo(it) }
+                    .build()
+                cachedTorPair = proxy to built
+                built
+            }
+        }
+    }
+
+    private suspend inline fun <T> withCancellableCall(
+        httpClient: OkHttpClient,
+        request: Request,
+        crossinline block: suspend (Response) -> T,
+    ): T {
+        val call = httpClient.newCall(request)
+        val job = currentCoroutineContext()[Job]
+        val handle = job?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { call.cancel() }
+        }
+        return try {
+            val resp = suspendCancellableCoroutine<Response> { cont ->
+                cont.invokeOnCancellation { runCatching { call.cancel() } }
+                call.enqueue(
+                    object : Callback {
+                        override fun onFailure(call: Call, e: IOException) {
+                            if (cont.isCancelled) return
+                            cont.resumeWith(Result.failure(e))
+                        }
+
+                        override fun onResponse(call: Call, response: Response) {
+                            if (!cont.isActive) {
+                                runCatching { response.close() }
+                                return
+                            }
+                            cont.resumeWith(Result.success(response))
+                        }
+                    }
+                )
+            }
+            resp.use { r ->
+                currentCoroutineContext().ensureActive()
+                block(r)
+            }
+        } finally {
+            handle?.dispose()
+        }
+    }
 
     suspend fun downloadFile(
         url: String,
@@ -89,6 +176,8 @@ class ParallelApkDownloader(
     ) {
         val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
         partFile.delete()
+        // Snapshot the HTTP client once so direct and Tor chunks never mix mid-download.
+        val activeClient = resolveClient()
         try {
             val probeReq = Request.Builder()
                 .url(url)
@@ -99,28 +188,36 @@ class ParallelApkDownloader(
                 .build()
 
             var probeResult: ProbeResult? = null
-            client.newCall(probeReq).execute().use { resp ->
-                if (!resp.isSuccessful) {
+            withCancellableCall(activeClient, probeReq) { resp ->
+                if (resp.code == 416) {
+                    // Range probe rejected by server/CDN; fall back cleanly to unsegmented GET
+                    probeResult = ProbeResult(finalUrl = url, supportsRange = false, totalBytes = expectedSizeHint.coerceAtLeast(0L))
+                } else if (!resp.isSuccessful) {
                     throw IOException("Ошибка загрузки APK: HTTP ${resp.code}")
-                }
-                val finalUrl = resp.request.url.toString()
-                if (resp.code == 206) {
-                    val total = parseContentRangeTotal(resp.header("Content-Range"))
-                        .takeIf { it > 0L }
-                        ?: expectedSizeHint.coerceAtLeast(0L)
-                    resp.body?.bytes()
-                    probeResult = ProbeResult(finalUrl = finalUrl, supportsRange = total > 0L, totalBytes = total)
                 } else {
-                    // Server ignored Range -> reuse this open 200 OK body directly instead of reopening
-                    val bodyTotal = resp.body?.contentLength()?.takeIf { it > 0L }
-                        ?: expectedSizeHint.coerceAtLeast(0L)
-                    streamSingleResponse(
-                        response = resp,
-                        totalBytes = bodyTotal,
-                        targetFile = partFile,
-                        onProgress = onProgress,
-                    )
-                    probeResult = null
+                    val finalUrl = resp.request.url.toString()
+                    if (url.startsWith("https://", ignoreCase = true) && !finalUrl.startsWith("https://", ignoreCase = true)) {
+                        throw IOException("Небезопасный редирект с HTTPS на $finalUrl")
+                    }
+                    if (resp.code == 206) {
+                        val rangeHeader = resp.header("Content-Range")
+                        val total = parseProbe206Total(rangeHeader)
+                            .takeIf { it > 0L }
+                            ?: expectedSizeHint.coerceAtLeast(0L)
+                        val validProbe = rangeHeader?.trim()?.startsWith("bytes 0-0/", ignoreCase = true) == true && total > 0L
+                        probeResult = ProbeResult(finalUrl = finalUrl, supportsRange = validProbe, totalBytes = total)
+                    } else {
+                        // Server ignored Range -> reuse this open 200 OK body directly instead of reopening
+                        val bodyTotal = resp.body?.contentLength()?.takeIf { it > 0L }
+                            ?: expectedSizeHint.coerceAtLeast(0L)
+                        streamSingleResponse(
+                            response = resp,
+                            totalBytes = bodyTotal,
+                            targetFile = partFile,
+                            onProgress = onProgress,
+                        )
+                        probeResult = null
+                    }
                 }
             }
 
@@ -128,6 +225,7 @@ class ParallelApkDownloader(
             if (probe != null) {
                 if (probe.supportsRange && probe.totalBytes >= minSegmentedBytes) {
                     downloadSegmented(
+                        httpClient = activeClient,
                         initialUrl = url,
                         initialFinalUrl = probe.finalUrl,
                         totalBytes = probe.totalBytes,
@@ -137,7 +235,9 @@ class ParallelApkDownloader(
                     )
                 } else {
                     downloadSingleGet(
+                        httpClient = activeClient,
                         url = probe.finalUrl,
+                        originUrl = url,
                         expectedSizeHint = maxOf(probe.totalBytes, expectedSizeHint),
                         userAgent = userAgent,
                         targetFile = partFile,
@@ -161,6 +261,7 @@ class ParallelApkDownloader(
     }
 
     private suspend fun downloadSegmented(
+        httpClient: OkHttpClient,
         initialUrl: String,
         initialFinalUrl: String,
         totalBytes: Long,
@@ -191,9 +292,11 @@ class ParallelApkDownloader(
                             val idx = nextChunkIndex.getAndIncrement()
                             if (idx >= chunks.size) break
                             val chunk = chunks[idx]
+                            val startedUrl = resolvedUrlRef.get()
                             val updatedUrl = downloadChunkWithRetry(
+                                httpClient = httpClient,
                                 initialUrl = initialUrl,
-                                currentFinalUrl = resolvedUrlRef.get(),
+                                currentFinalUrl = startedUrl,
                                 chunk = chunk,
                                 totalBytes = totalBytes,
                                 channel = channel,
@@ -203,9 +306,11 @@ class ParallelApkDownloader(
                                     val nowBytes = downloaded.addAndGet(count).coerceIn(0L, totalBytes)
                                     progressTracker.maybeSample(nowBytes, totalBytes, force = false)?.let(onProgress)
                                 },
-                                onResolveRefresh = { refreshed -> resolvedUrlRef.set(refreshed) },
+                                onResolveRefresh = { refreshed -> resolvedUrlRef.compareAndSet(startedUrl, refreshed) },
                             )
-                            resolvedUrlRef.set(updatedUrl)
+                            if (updatedUrl != startedUrl) {
+                                resolvedUrlRef.compareAndSet(startedUrl, updatedUrl)
+                            }
                         }
                     }
                 }
@@ -220,6 +325,7 @@ class ParallelApkDownloader(
     }
 
     private suspend fun downloadChunkWithRetry(
+        httpClient: OkHttpClient,
         initialUrl: String,
         currentFinalUrl: String,
         chunk: ByteChunk,
@@ -234,13 +340,16 @@ class ParallelApkDownloader(
         var chunkOffset = 0L
         val chunkLength = chunk.endInclusive - chunk.start + 1L
         var lastError: Throwable? = null
+        var attempt = 0
+        var urlRefreshedForChunk = false
 
-        for (attempt in 0..maxChunkRetries) {
+        while (attempt <= maxChunkRetries) {
             currentCoroutineContext().ensureActive()
             val reqStart = chunk.start + chunkOffset
             if (reqStart > chunk.endInclusive) return activeUrl
 
-            val attemptResult = runCatching {
+            var retryImmediatelyAfterRefresh = false
+            try {
                 val req = Request.Builder()
                     .url(activeUrl)
                     .cacheControl(CacheControl.FORCE_NETWORK)
@@ -249,16 +358,23 @@ class ParallelApkDownloader(
                     .header("Range", "bytes=$reqStart-${chunk.endInclusive}")
                     .build()
 
-                client.newCall(req).execute().use { resp ->
-                    if (resp.code == 403 || resp.code == 410) {
-                        // Signed GitHub CDN URL may have expired; refresh from origin once before throwing
-                        activeUrl = refreshRedirectUrl(initialUrl, userAgent)
+                withCancellableCall(httpClient, req) { resp ->
+                    if ((resp.code == 403 || resp.code == 410) && !urlRefreshedForChunk) {
+                        urlRefreshedForChunk = true
+                        activeUrl = refreshRedirectUrl(httpClient, initialUrl, userAgent)
                         onResolveRefresh(activeUrl)
-                        throw IOException("CDN URL обновлен после HTTP ${resp.code}")
+                        retryImmediatelyAfterRefresh = true
+                        return@withCancellableCall
                     }
                     val validSingle = reqStart == 0L && chunk.endInclusive == totalBytes - 1L && resp.code == 200
                     if (resp.code != 206 && !validSingle) {
                         throw IOException("Ошибка сегмента ${chunk.start}-${chunk.endInclusive}: HTTP ${resp.code}")
+                    }
+                    if (resp.code == 206) {
+                        val contentRange = resp.header("Content-Range").orEmpty()
+                        if (!contentRange.startsWith("bytes $reqStart-", ignoreCase = true)) {
+                            throw IOException("Некорректный Content-Range сегмента: $contentRange (ожидалось bytes $reqStart-)")
+                        }
                     }
                     val body = resp.body ?: throw IOException("Пустой ответ сегмента")
                     val expectedSlice = chunk.endInclusive - reqStart + 1L
@@ -279,12 +395,17 @@ class ParallelApkDownloader(
                         throw IOException("Преждевременный конец сегмента: $chunkOffset из $chunkLength байт")
                     }
                 }
+                if (!retryImmediatelyAfterRefresh) {
+                    return activeUrl
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                lastError = t
             }
-
-            if (attemptResult.isSuccess) return activeUrl
-            val err = attemptResult.exceptionOrNull()!!
-            if (err is CancellationException) throw err
-            lastError = err
+            if (!retryImmediatelyAfterRefresh) {
+                attempt++
+            }
         }
 
         throw IOException(
@@ -293,39 +414,61 @@ class ParallelApkDownloader(
         )
     }
 
-    private fun refreshRedirectUrl(url: String, userAgent: String): String {
+    private suspend fun refreshRedirectUrl(
+        httpClient: OkHttpClient,
+        url: String,
+        userAgent: String,
+    ): String {
         val req = Request.Builder()
             .url(url)
             .cacheControl(CacheControl.FORCE_NETWORK)
             .header("User-Agent", userAgent)
             .header("Range", "bytes=0-0")
             .build()
-        client.newCall(req).execute().use { resp ->
+        return withCancellableCall(httpClient, req) { resp ->
             if (!resp.isSuccessful) throw IOException("Ошибка обновления ссылки APK: HTTP ${resp.code}")
-            return resp.request.url.toString()
+            val refreshed = resp.request.url.toString()
+            if (url.startsWith("https://", ignoreCase = true) && !refreshed.startsWith("https://", ignoreCase = true)) {
+                throw IOException("Небезопасный редирект с HTTPS на $refreshed")
+            }
+            refreshed
         }
     }
 
     private suspend fun downloadSingleGet(
+        httpClient: OkHttpClient,
         url: String,
+        originUrl: String = url,
         expectedSizeHint: Long,
         userAgent: String,
         targetFile: File,
         onProgress: (DownloadProgress) -> Unit,
     ) {
-        val req = Request.Builder()
-            .url(url)
-            .cacheControl(CacheControl.FORCE_NETWORK)
-            .header("User-Agent", userAgent)
-            .header("Accept-Encoding", "identity")
-            .build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("Ошибка загрузки APK: HTTP ${resp.code}")
+        val urlsToTry = if (originUrl != url) listOf(url, originUrl) else listOf(url)
+        var lastCode = 0
+        for (targetUrl in urlsToTry) {
+            val req = Request.Builder()
+                .url(targetUrl)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .header("User-Agent", userAgent)
+                .header("Accept-Encoding", "identity")
+                .build()
+            var succeeded = false
+            withCancellableCall(httpClient, req) { resp ->
+                lastCode = resp.code
+                if ((resp.code == 403 || resp.code == 410) && targetUrl != originUrl) {
+                    return@withCancellableCall
+                }
+                if (!resp.isSuccessful) {
+                    throw IOException("Ошибка загрузки APK: HTTP ${resp.code}")
+                }
+                val total = resp.body?.contentLength()?.takeIf { it > 0L } ?: expectedSizeHint.coerceAtLeast(0L)
+                streamSingleResponse(resp, total, targetFile, onProgress)
+                succeeded = true
             }
-            val total = resp.body?.contentLength()?.takeIf { it > 0L } ?: expectedSizeHint.coerceAtLeast(0L)
-            streamSingleResponse(resp, total, targetFile, onProgress)
+            if (succeeded) return
         }
+        throw IOException("Ошибка загрузки APK: HTTP $lastCode")
     }
 
     private suspend fun streamSingleResponse(
@@ -413,7 +556,7 @@ class ParallelApkDownloader(
         return chunks
     }
 
-    private fun parseContentRangeTotal(headerValue: String?): Long {
+    private fun parseProbe206Total(headerValue: String?): Long {
         if (headerValue.isNullOrBlank()) return -1L
         val totalPart = headerValue.substringAfter('/', missingDelimiterValue = "").trim()
         return totalPart.toLongOrNull() ?: -1L

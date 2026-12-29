@@ -72,4 +72,26 @@ class ManifestSecurityTest {
     fun googleMapsFlagDefaultsToDisabled() {
         assertFalse("ENABLE_GOOGLE_MAPS must default to false", BuildConfig.ENABLE_GOOGLE_MAPS)
     }
+
+    @Test
+    fun flavorManifestsAndFilePathsIsolateUpdaterFromPlayFlavor() {
+        val mainPaths = listOf(
+            File("src/main/res/xml/file_paths.xml"),
+            File("app/src/main/res/xml/file_paths.xml"),
+        ).first { it.exists() }.readText()
+        assertFalse("main file_paths.xml (used by play) must NOT declare updates/ path", mainPaths.contains("updates/"))
+        assertTrue("main file_paths.xml must keep diag_export/", mainPaths.contains("diag_export/"))
+
+        val githubPaths = listOf(
+            File("src/github/res/xml/file_paths.xml"),
+            File("app/src/github/res/xml/file_paths.xml"),
+        ).first { it.exists() }.readText()
+        assertTrue("github file_paths.xml must declare updates/", githubPaths.contains("updates/"))
+
+        val githubManifest = listOf(
+            File("src/github/AndroidManifest.xml"),
+            File("app/src/github/AndroidManifest.xml"),
+        ).first { it.exists() }.readText()
+        assertTrue(githubManifest.contains("android.permission.REQUEST_INSTALL_PACKAGES"))
+    }
 }

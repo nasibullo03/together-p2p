@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PowerManager
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 
 object PermissionStateChecker {
@@ -13,10 +14,13 @@ object PermissionStateChecker {
         val fine = hasPermission(context, Manifest.permission.ACCESS_FINE_LOCATION)
         val coarse = hasPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)
         val background = hasPermission(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        val appNotificationsEnabled = runCatching {
+            NotificationManagerCompat.from(context).areNotificationsEnabled()
+        }.getOrDefault(true)
         val notifications = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            hasPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+            hasPermission(context, Manifest.permission.POST_NOTIFICATIONS) && appNotificationsEnabled
         } else {
-            true
+            appNotificationsEnabled
         }
         val activity = false
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager

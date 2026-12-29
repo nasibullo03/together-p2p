@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="widget_card_bg_start">#26141C</color>
+    <color name="widget_card_bg_end">#1C0F15</color>
+    <color name="widget_card_stroke">#6D2444</color>
+    <color name="widget_card_text_primary">#FFE4EC</color>
+    <color name="widget_card_text_days">#FDA4AF</color>
+    <color name="widget_card_text_accent">#FB7185</color>
+    <color name="widget_card_text_secondary">#E2C2CE</color>
+    <color name="widget_card_text_muted">#CBA6B4</color>
+</resources>

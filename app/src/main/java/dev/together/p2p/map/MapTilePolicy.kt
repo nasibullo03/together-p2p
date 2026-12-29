@@ -79,3 +79,50 @@ object MapTilePolicy {
         MapProvider.GOOGLE_MAPS -> ResolvedMapStyle.Uri(STYLE_LIBERTY)
     }
 }
+
+/**
+ * Single process-wide OkHttp disk cache shared between live MapLibre tile loading
+ * and manual offline prefetching so two DiskLruCache instances never corrupt the journal.
+ */
+object MapTileCacheProvider {
+    private val lock = Any()
+
+    @Volatile
+    private var sharedCache: okhttp3.Cache? = null
+
+    fun get(context: android.content.Context): okhttp3.Cache {
+        sharedCache?.let { return it }
+        return synchronized(lock) {
+            sharedCache ?: okhttp3.Cache(
+                java.io.File(context.applicationContext.cacheDir, "map_tiles_http_cache"),
+                MapTilePolicy.OPENFREEMAP_MAX_BYTES,
+            ).also { sharedCache = it }
+        }
+    }
+
+    fun clear(context: android.content.Context) {
+        synchronized(lock) {
+            val existing = sharedCache
+            if (existing != null) {
+                runCatching { existing.evictAll() }
+            } else {
+                runCatching {
+                    java.io.File(context.applicationContext.cacheDir, "map_tiles_http_cache").deleteRecursively()
+                }
+            }
+        }
+    }
+
+    fun resetAndDelete(context: android.content.Context) {
+        synchronized(lock) {
+            val existing = sharedCache
+            sharedCache = null
+            if (existing != null) {
+                runCatching { existing.close() }
+            }
+            runCatching {
+                java.io.File(context.applicationContext.cacheDir, "map_tiles_http_cache").deleteRecursively()
+            }
+        }
+    }
+}

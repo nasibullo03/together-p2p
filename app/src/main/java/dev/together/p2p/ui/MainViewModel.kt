@@ -9,10 +9,22 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.together.p2p.BuildConfig
 import dev.together.p2p.TogetherApp
+import dev.together.p2p.diagnostics.DiagnosticComponent
+import dev.together.p2p.diagnostics.DiagnosticEventId
+import dev.together.p2p.diagnostics.DiagnosticExportPreview
+import dev.together.p2p.diagnostics.DiagnosticExportResult
+import dev.together.p2p.diagnostics.DiagnosticLevel
+import dev.together.p2p.diagnostics.DiagnosticResult
+import dev.together.p2p.diagnostics.DiagnosticUiSnapshot
 import dev.together.p2p.location.LocationForegroundService
+import dev.together.p2p.location.RomanticStatsCalculator
 import dev.together.p2p.location.SharedPlaceMonitor
 import dev.together.p2p.location.TrackingMode
 import dev.together.p2p.map.HistoryOwnerFilter
+import dev.together.p2p.map.MapTileCacheProvider
+import dev.together.p2p.map.MapTilePolicy
+import dev.together.p2p.map.OfflineMapPrefetcher
+import dev.together.p2p.map.ResolvedMapStyle
 import dev.together.p2p.permissions.OemAutostartNavigator
 import dev.together.p2p.permissions.PermissionStateChecker
 import dev.together.p2p.protocol.PeerMessage
@@ -47,8 +59,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val coordinator = AppStateCoordinator(prefsStore) { container.outboxRepository() }
     val state: StateFlow<AppUiState> = coordinator.state
+    val diagnosticSnapshot: StateFlow<DiagnosticUiSnapshot> = container.diagnosticLogger.snapshot
 
-    private val historyQuery = MutableStateFlow(HistoryOwnerFilter.BOTH to 24)
+    private val historyWindowHoursFlow = MutableStateFlow(24)
+    private val historyFilterFlow = MutableStateFlow(HistoryOwnerFilter.BOTH)
 
     init {
         coordinator.ensureIdentityKeys()
@@ -90,6 +104,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            container.recentPulses.collect { list ->
+                coordinator.setRecentPulses(list)
+            }
+        }
+
+        viewModelScope.launch {
             channelManager.partnerProtocolCaps.collect { caps ->
                 coordinator.updatePartnerSupportsV3((caps and PeerMessage.CAP_V3_ROMANTIC) != 0)
             }
@@ -115,18 +135,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
-            historyQuery
-                .flatMapLatest { (filter, hours) ->
-                    val ownerArg = when (filter) {
-                        HistoryOwnerFilter.BOTH -> null
-                        HistoryOwnerFilter.SELF_ONLY -> HistoryOwner.SELF
-                        HistoryOwnerFilter.PARTNER_ONLY -> HistoryOwner.PARTNER
+            val allWindowPointsFlow = historyWindowHoursFlow.flatMapLatest { hours ->
+                container.observeMovementHistory(ownerFilter = null, windowHours = hours)
+            }
+            combine(allWindowPointsFlow, historyFilterFlow) { allPoints, filter ->
+                allPoints to filter
+            }.collect { (allPoints, filter) ->
+                val (filtered, summary) = withContext(Dispatchers.Default) {
+                    val computedSummary = RomanticStatsCalculator.calculateSummary(allPoints)
+                    val shown = when (filter) {
+                        HistoryOwnerFilter.BOTH -> allPoints
+                        HistoryOwnerFilter.SELF_ONLY -> allPoints.filter { it.owner == HistoryOwner.SELF }
+                        HistoryOwnerFilter.PARTNER_ONLY -> allPoints.filter { it.owner == HistoryOwner.PARTNER }
                     }
-                    container.observeMovementHistory(ownerArg, hours)
+                    shown to computedSummary
                 }
-                .collect { points ->
-                    coordinator.setHistoryPoints(points)
-                }
+                coordinator.setHistoryPoints(filtered, summary)
+            }
         }
 
         viewModelScope.launch {
@@ -143,10 +168,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 coreFlow,
                 channelManager.lastDialStatus,
                 torManager.lastTorDiagnostic,
-            ) { core, dialStatus, torDiag ->
+                torManager.httpProxyConfig,
+            ) { core, dialStatus, torDiag, httpProxy ->
                 coordinator.updateChannelTelemetry(
                     torStatus = core.status,
                     socksPort = core.socksPort,
+                    httpProxyConfig = httpProxy,
                     peerConnected = core.peerConnected,
                     fingerprint = core.fingerprint,
                     createdAtMs = core.createdAtMs,
@@ -158,6 +185,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             prefsStore.settingsFlow.collect { external ->
+                container.diagnosticLogger.setLoggingEnabled(external.diagnosticModeEnabled)
                 if (external != coordinator.state.value.settings.appSettings) {
                     coordinator.syncExternalSettings(external)
                 }
@@ -176,13 +204,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (prefsStore.loadSettings().autoCheckUpdates) {
                 viewModelScope.launch {
-                    updater.checkForUpdates(silentIfUpToDate = true)
+                    if (!prefsStore.loadSettings().updatesOverTor || torManager.httpProxyConfig.value != null) {
+                        updater.checkForUpdatesIfNeeded()
+                    }
+                }
+            }
+            viewModelScope.launch {
+                torManager.httpProxyConfig.collect { proxy ->
+                    if (proxy != null && prefsStore.loadSettings().autoCheckUpdates && prefsStore.loadSettings().updatesOverTor) {
+                        updater.checkForUpdatesIfNeeded()
+                    }
                 }
             }
         }
     }
 
     fun checkForUpdatesNow() {
+        if (!BuildConfig.ENABLE_SELF_UPDATE) return
         viewModelScope.launch {
             updater.checkForUpdates(silentIfUpToDate = false)
         }
@@ -191,8 +229,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var downloadJob: Job? = null
 
     fun downloadUpdate(release: GitHubReleaseInfo) {
-        downloadJob?.cancel()
+        if (!BuildConfig.ENABLE_SELF_UPDATE) return
+        val previous = downloadJob
         downloadJob = viewModelScope.launch {
+            runCatching { previous?.cancel() }
+            runCatching { previous?.join() }
             updater.downloadAndVerify(release)
         }
     }
@@ -203,6 +244,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun installReadyUpdate(context: Context) {
+        if (!BuildConfig.ENABLE_SELF_UPDATE) return
         val current = updater.state.value
         if (current is UpdateState.ReadyToInstall) {
             updater.installApk(context, current.apkFile)
@@ -212,16 +254,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openInstallPermissionSettings(context: Context) {
+        if (!BuildConfig.ENABLE_SELF_UPDATE) return
         updater.openInstallPermissionSettings(context)
     }
 
     fun dismissUpdatePrompt() {
+        if (!BuildConfig.ENABLE_SELF_UPDATE) return
         updater.dismissPrompt()
     }
 
+    fun retryVaultUnlock(): Boolean {
+        val ok = prefsStore.retryLoadVault()
+        if (ok) {
+            coordinator.syncExternalSettings(prefsStore.loadSettings())
+            coordinator.ensureIdentityKeys()
+            refreshPermissions()
+        }
+        return ok
+    }
+
+    private var lastPermissionSignature: String? = null
+
     fun refreshPermissions() {
-        updater.refreshInstallPermissionIfReady()
+        if (BuildConfig.ENABLE_SELF_UPDATE) {
+            updater.refreshInstallPermissionIfReady()
+        }
         val status = PermissionStateChecker.check(getApplication())
+        val sig = "${status.fineLocation}|${status.coarseLocation}|${status.backgroundLocation}|${status.notifications}|${status.batteryOptimizationIgnored}"
+        if (lastPermissionSignature != null && lastPermissionSignature != sig) {
+            container.diagnosticLogger.record(
+                level = DiagnosticLevel.INFO,
+                component = DiagnosticComponent.PERMISSIONS,
+                eventId = DiagnosticEventId.PERMISSION_STATE_CHANGED,
+                operation = "PERMISSIONS_UPDATED",
+                result = DiagnosticResult.STATE,
+                safeDetail = "fine=${status.fineLocation}, bg=${status.backgroundLocation}, notif=${status.notifications}, dozeIgnored=${status.batteryOptimizationIgnored}",
+            )
+        }
+        lastPermissionSignature = sig
         coordinator.updatePermissions(status)
         if (status.fineLocation || status.coarseLocation) {
             locationEngine.seedFromLastKnownIfEmpty()
@@ -229,21 +299,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onActivityStarted() {
+        container.resumeFromTimedPauseIfDue()
         refreshPermissions()
         val st = coordinator.state.value
-        if (!st.settings.appSettings.isInvisiblePaused &&
+        if (st.pairingStep == PairingStep.PAIRED && !st.settings.appSettings.isInvisiblePaused) {
+            if (st.permissions.fineLocation || st.permissions.coarseLocation) {
+                startPeerAndTrackingIfReady()
+                locationEngine.ensureStarted(5_000L, 5f)
+                locationEngine.requestFreshFix()
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                channelManager.forceDialNow()
+                channelManager.probePartnerPresenceNow()
+            }
+        } else if (!st.settings.appSettings.isInvisiblePaused &&
             (st.permissions.fineLocation || st.permissions.coarseLocation)
         ) {
             locationEngine.ensureStarted(5_000L, 5f)
             locationEngine.requestFreshFix()
         }
-        if (st.pairingStep == PairingStep.PAIRED && !st.settings.appSettings.isInvisiblePaused) {
-            viewModelScope.launch(Dispatchers.IO) {
-                channelManager.forceDialNow()
-                channelManager.probePartnerPresenceNow()
-            }
-        }
-        if (prefsStore.loadSettings().autoCheckUpdates) {
+        val curSettings = prefsStore.loadSettings()
+        if (BuildConfig.ENABLE_SELF_UPDATE &&
+            curSettings.autoCheckUpdates &&
+            (!curSettings.updatesOverTor || torManager.httpProxyConfig.value != null)
+        ) {
             viewModelScope.launch {
                 updater.checkForUpdatesIfNeeded()
             }
@@ -256,6 +335,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (st.pairingStep != PairingStep.PAIRED || st.settings.appSettings.isInvisiblePaused) {
             locationEngine.stopTracking()
         } else {
+            // Restore balanced/live profile directly on tracker even if background startService throws
+            val isLive = st.settings.appSettings.liveModeEnabled
+            locationEngine.ensureStarted(
+                intervalMs = if (isLive) 5_000L else 15_000L,
+                minDistanceM = if (isLive) 5f else 15f,
+            )
             val ctx = getApplication<Application>()
             runCatching {
                 ctx.startService(
@@ -283,6 +368,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun handleAvatarPicked(uri: Uri) {
+        coordinator.setProfileStatus("Обработка фото (удаление EXIF)…", isError = false, processing = true)
         viewModelScope.launch(Dispatchers.IO) {
             val ctx = getApplication<Application>()
             val readResult = runCatching {
@@ -302,28 +388,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } ?: error("Не удалось открыть выбранное изображение")
             }
             if (readResult.isFailure) {
-                coordinator.showStatusBanner(readResult.exceptionOrNull()?.localizedMessage ?: "Ошибка чтения изображения")
+                val msg = readResult.exceptionOrNull()?.localizedMessage ?: "Ошибка чтения изображения"
+                coordinator.setProfileStatus(msg, isError = true, processing = false)
+                coordinator.showStatusBanner(msg)
                 return@launch
             }
             val raw = readResult.getOrThrow()
             val processed = runCatching { AvatarProcessor.processToWebpCleanExif(raw) }.getOrElse { err ->
-                coordinator.showStatusBanner(err.localizedMessage ?: "Не удалось обработать изображение")
+                val msg = err.localizedMessage ?: "Не удалось обработать изображение"
+                coordinator.setProfileStatus(msg, isError = true, processing = false)
+                coordinator.showStatusBanner(msg)
                 return@launch
             }
-            val dest = File(ctx.filesDir, "self_avatar.webp")
-            dest.writeBytes(processed.bytes)
+            val dest = File(ctx.filesDir, "self_avatar.enc")
+            runCatching { AvatarProcessor.writeEncryptedAvatar(dest, processed.bytes, prefsStore::encryptAuxiliaryBytes) }
+                .onFailure {
+                    val msg = "Не удалось зашифровать и сохранить фото"
+                    coordinator.setProfileStatus(msg, isError = true, processing = false)
+                    coordinator.showStatusBanner(msg)
+                    return@launch
+                }
+            runCatching { File(ctx.filesDir, "self_avatar.webp").delete() }
             coordinator.saveProfile(
                 name = coordinator.state.value.profile.displayName,
                 avatarSha256 = processed.sha256Hex,
                 avatarPath = dest.absolutePath,
             )
             sendProfileToPartner(processed.bytes, processed.sha256Hex)
+            coordinator.setProfileStatus("Фото обновлено (EXIF удалён)", isError = false, processing = false)
         }
     }
 
     fun removeSelfAvatar() {
+        coordinator.setProfileStatus("Удаление фото…", isError = false, processing = true)
         viewModelScope.launch(Dispatchers.IO) {
             val ctx = getApplication<Application>()
+            runCatching { File(ctx.filesDir, "self_avatar.enc").delete() }
             runCatching { File(ctx.filesDir, "self_avatar.webp").delete() }
             coordinator.saveProfile(
                 name = coordinator.state.value.profile.displayName,
@@ -332,6 +432,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 clearAvatar = true,
             )
             sendProfileToPartner(ByteArray(0), null)
+            coordinator.setProfileStatus("Фото удалено", isError = false, processing = false)
         }
     }
 
@@ -345,7 +446,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun syncCurrentProfileToPartner() {
         val profile = coordinator.state.value.profile
         val avatarBytes = profile.avatarPath
-            ?.let { path -> runCatching { File(path).takeIf { it.exists() }?.readBytes() }.getOrNull() }
+            ?.let { path -> AvatarProcessor.readAvatarPlainBytes(File(path), prefsStore::decryptAuxiliaryBytes) }
             ?: ByteArray(0)
         sendProfileToPartner(avatarBytes, profile.avatarSha256)
     }
@@ -362,7 +463,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     chunkIndex = 0,
                     totalChunks = 1,
                     avatarChunk = ByteArray(0),
-                    protocolCaps = PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC,
+                    protocolCaps = PeerMessage.CURRENT_PROTOCOL_CAPS,
                 ),
             )
         } else {
@@ -377,7 +478,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     chunkIndex = i,
                     totalChunks = total,
                     avatarChunk = avatarBytes.copyOfRange(start, end),
-                    protocolCaps = PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC,
+                    protocolCaps = PeerMessage.CURRENT_PROTOCOL_CAPS,
                 )
             }
         }
@@ -390,7 +491,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (isPaused) {
                 coordinator.onPingPartnerClicked(
                     isPeerConnected = false,
-                    sendNow = { channelManager.sendOrQueue(it) },
+                    sendNow = { false },
                 )
                 coordinator.showStatusBanner("Невидимка активна: запрос в очереди до выхода из паузы")
                 return@launch
@@ -399,20 +500,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             channelManager.probePartnerPresenceNow()
             coordinator.onPingPartnerClicked(
                 isPeerConnected = channelManager.peerConnected.value || coordinator.state.value.peerConnected,
-                sendNow = { channelManager.sendOrQueue(it) },
+                sendNow = { channelManager.flushOutboxNow() },
             )
-            channelManager.flushOutboxNow()
         }
     }
 
     fun sendPulse(pulseType: PulseType) {
+        container.recordPulseEvent(pulseType, fromPartner = false)
         viewModelScope.launch(Dispatchers.IO) {
             val isPaused = coordinator.state.value.settings.appSettings.isInvisiblePaused
             if (isPaused) {
                 coordinator.onPulseClicked(
                     isPeerConnected = false,
                     pulseType = pulseType,
-                    sendDirect = { channelManager.sendOrQueue(it) },
+                    sendDirect = { false },
                 )
                 coordinator.showStatusBanner("Невидимка активна: сигнал в очереди до выхода из паузы")
                 return@launch
@@ -421,9 +522,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             coordinator.onPulseClicked(
                 isPeerConnected = channelManager.peerConnected.value || coordinator.state.value.peerConnected,
                 pulseType = pulseType,
-                sendDirect = { channelManager.sendOrQueue(it) },
+                sendDirect = { channelManager.flushOutboxNow() },
             )
-            channelManager.flushOutboxNow()
         }
     }
 
@@ -440,10 +540,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val rtt = coordinator.state.value.presenceRttMs?.let { " · $it мс" }.orEmpty()
                 coordinator.showStatusBanner("Связь с партнёром активна$rtt")
             } else if (!coordinator.state.value.peerConnected) {
-                coordinator.onPingPartnerClicked(
-                    isPeerConnected = false,
-                    sendNow = { channelManager.sendOrQueue(it) },
-                )
+                coordinator.showStatusBanner("Партнёр пока не в сети — пробуем подключиться через Tor…")
             }
         }
     }
@@ -463,7 +560,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val hint = if (coordinator.state.value.partnerSupportsV3 || !coordinator.state.value.peerConnected) {
                     "Настроение сохранено и будет передано партнёру"
                 } else {
-                    "Сохранено (партнёру нужно обновиться до v1.5.0)"
+                    "Сохранено локально (партнёру нужно обновиться до v1.5+)"
                 }
                 coordinator.showStatusBanner(hint)
             }
@@ -499,21 +596,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         viewModelScope.launch(Dispatchers.IO) {
             container.sharedPlaceDao().upsertAll(listOf(entity))
-            val partner = container.partnerDao().getPartnerState()
-            if (partner?.lat != null && partner.lng != null) {
+            val activePlaces = container.sharedPlaceDao().listActiveOnce()
+            container.partnerDao().updateSafely { partner ->
+                if (partner?.lat == null || partner.lng == null) return@updateSafely null
                 val eval = SharedPlaceMonitor.evaluatePartnerPlace(
                     lat = partner.lat,
                     lng = partner.lng,
                     isPaused = partner.isPaused,
-                    places = container.sharedPlaceDao().listActiveOnce(),
+                    places = activePlaces,
                     previousPlaceId = partner.currentPlaceId,
                 )
-                container.partnerDao().upsert(
-                    partner.copy(
-                        currentPlaceId = eval.currentPlace?.placeId,
-                        currentPlaceName = eval.currentPlace?.name,
-                        currentPlaceEmoji = eval.currentPlace?.emoji,
-                    )
+                partner.copy(
+                    currentPlaceId = eval.currentPlace?.placeId,
+                    currentPlaceName = eval.currentPlace?.name,
+                    currentPlaceEmoji = eval.currentPlace?.emoji,
                 )
             }
             if (!coordinator.state.value.settings.appSettings.isInvisiblePaused) {
@@ -524,13 +620,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateSharedPlace(
+        placeId: String,
+        name: String,
+        emoji: String,
+        radiusMeters: Float,
+    ) {
+        val cleanName = name.trim().take(32).ifBlank { "Наше место" }
+        val cleanEmoji = emoji.trim().take(8).ifBlank { "❤️" }
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = container.sharedPlaceDao().listAllOnce().firstOrNull { it.placeId == placeId } ?: return@launch
+            val monotonicTs = maxOf(
+                System.currentTimeMillis(),
+                container.sharedPlaceDao().maxUpdatedAt().coerceAtMost(Long.MAX_VALUE - 1L) + 1L,
+            )
+            val updated = existing.copy(
+                name = cleanName,
+                emoji = cleanEmoji,
+                radiusMeters = radiusMeters.coerceIn(50f, 500f),
+                updatedAtUtcMs = monotonicTs,
+                isDeleted = false,
+            )
+            container.sharedPlaceDao().upsertAll(listOf(updated))
+            if (!coordinator.state.value.settings.appSettings.isInvisiblePaused) {
+                channelManager.forceDialNow()
+            }
+            container.syncSharedPlacesNow()
+            coordinator.showStatusBanner("Место «$cleanName» обновлено")
+        }
+    }
+
     fun deleteSharedPlace(placeId: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            container.sharedPlaceDao().softDelete(placeId, System.currentTimeMillis())
-            val partner = container.partnerDao().getPartnerState()
-            if (partner != null && partner.currentPlaceId == placeId) {
-                container.partnerDao().upsert(
-                    partner.copy(currentPlaceId = null, currentPlaceName = null, currentPlaceEmoji = null)
+            val monotonicTs = maxOf(
+                System.currentTimeMillis(),
+                container.sharedPlaceDao().maxUpdatedAt().coerceAtMost(Long.MAX_VALUE - 1L) + 1L,
+            )
+            container.sharedPlaceDao().softDelete(placeId, monotonicTs)
+            val remainingActive = container.sharedPlaceDao().listActiveOnce()
+            container.partnerDao().updateSafely { partner ->
+                if (partner == null) return@updateSafely null
+                val eval = SharedPlaceMonitor.evaluatePartnerPlace(
+                    lat = partner.lat,
+                    lng = partner.lng,
+                    isPaused = partner.isPaused,
+                    places = remainingActive,
+                    previousPlaceId = if (partner.currentPlaceId == placeId) null else partner.currentPlaceId,
+                )
+                partner.copy(
+                    currentPlaceId = eval.currentPlace?.placeId,
+                    currentPlaceName = eval.currentPlace?.name,
+                    currentPlaceEmoji = eval.currentPlace?.emoji,
                 )
             }
             container.syncSharedPlacesNow()
@@ -541,25 +681,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         coordinator.setRelationshipStartDate(epochDay)
     }
 
-    fun setTrackingMode(mode: TrackingMode) {
-        coordinator.setTrackingMode(mode)
+    fun setTrackingMode(mode: TrackingMode, pauseDurationMs: Long? = null) {
+        coordinator.setTrackingMode(mode, pauseDurationMs = pauseDurationMs)
         val ctx = getApplication<Application>()
         val st = coordinator.state.value
-        val hasLocPerm = st.permissions.fineLocation || st.permissions.coarseLocation
+        val livePerms = PermissionStateChecker.check(ctx)
+        val hasLocPerm = livePerms.fineLocation || livePerms.coarseLocation
 
         when (mode) {
             TrackingMode.PAUSED -> {
+                val resumeAt = st.settings.appSettings.invisibleUntilUtcMs
+                if (resumeAt > 0L) {
+                    container.wakeScheduler.scheduleAutoResumePause(resumeAt)
+                } else {
+                    container.wakeScheduler.cancelAutoResumePause()
+                }
+                locationEngine.setTrackingModeLabel("PAUSED")
                 locationEngine.stopTracking()
-                runCatching {
-                    ContextCompat.startForegroundService(
-                        ctx,
-                        Intent(ctx, LocationForegroundService::class.java).apply {
-                            action = LocationForegroundService.ACTION_PAUSE
-                        },
+                val serviceRunning = LocationForegroundService.isRunning.get()
+                if (serviceRunning && hasLocPerm) {
+                    val started = runCatching {
+                        ContextCompat.startForegroundService(
+                            ctx,
+                            Intent(ctx, LocationForegroundService::class.java).apply {
+                                action = LocationForegroundService.ACTION_PAUSE
+                            },
+                        )
+                    }
+                    if (started.isSuccess) return
+                }
+                if (serviceRunning) {
+                    runCatching { ctx.stopService(LocationForegroundService.startIntent(ctx)) }
+                }
+                viewModelScope.launch(Dispatchers.IO) {
+                    val settings = prefsStore.loadSettings()
+                    val seqId = prefsStore.nextSeqId()
+                    val bat = locationEngine.readBatterySnapshot()
+                    val pausedPkt = dev.together.p2p.location.TrackingModeController().buildPausedLocationPacket(
+                        seqId = seqId,
+                        nowUtcMs = System.currentTimeMillis(),
+                        batteryPct = if (settings.shareBatteryLevel) bat.levelPct else null,
+                        isCharging = settings.shareBatteryLevel && bat.isCharging,
                     )
+                    runCatching {
+                        container.movementHistoryRecorder().recordSelfPoint(
+                            lat = 0.0,
+                            lng = 0.0,
+                            accuracyMeters = 0f,
+                            speedMps = 0f,
+                            bearingDeg = 0f,
+                            activityState = dev.together.p2p.protocol.ActivityState.STILL,
+                            timestampUtcMs = System.currentTimeMillis(),
+                            seqId = seqId,
+                            isPaused = true,
+                            enabled = settings.movementHistoryEnabled,
+                            shareWithPartner = settings.historyShareWithPartner,
+                        )
+                    }
+                    runCatching { channelManager.sendOrQueue(pausedPkt) }
+                    runCatching { channelManager.sleepForDutyCycle() }
                 }
             }
             TrackingMode.LIVE -> {
+                container.wakeScheduler.cancelAutoResumePause()
                 startPeerAndTrackingIfReady()
                 if (hasLocPerm) {
                     runCatching {
@@ -573,6 +757,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             TrackingMode.BALANCED_BACKGROUND -> {
+                container.wakeScheduler.cancelAutoResumePause()
                 startPeerAndTrackingIfReady()
                 if (hasLocPerm) {
                     runCatching {
@@ -600,18 +785,91 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         setTrackingMode(next)
     }
 
+    private var historyReplayJob: Job? = null
+
     fun setHistoryFilter(filter: HistoryOwnerFilter) {
+        historyReplayJob?.cancel()
+        historyReplayJob = null
         coordinator.setHistoryFilter(filter)
-        historyQuery.value = filter to coordinator.state.value.historyWindowHours
+        historyFilterFlow.value = filter
     }
 
     fun setHistoryWindowHours(hours: Int) {
+        historyReplayJob?.cancel()
+        historyReplayJob = null
         coordinator.setHistoryWindowHours(hours)
-        historyQuery.value = coordinator.state.value.historyFilter to hours
+        historyWindowHoursFlow.value = hours
     }
 
-    fun setHistoryReplayProgress(progress: Float?) {
+    fun setHistoryReplayProgress(progress: Float?, stopPlayback: Boolean = true) {
+        if (stopPlayback || progress == null) {
+            historyReplayJob?.cancel()
+            historyReplayJob = null
+            if (progress == null) {
+                coordinator.setHistoryReplayPlayback(false, null)
+            } else if (stopPlayback) {
+                coordinator.setHistoryReplayPlayback(false, null)
+            }
+        }
         coordinator.setHistoryReplayProgress(progress)
+    }
+
+    fun toggleHistoryReplayPlayback() {
+        val st = coordinator.state.value
+        if (st.historyReplayPlaying) {
+            historyReplayJob?.cancel()
+            historyReplayJob = null
+            coordinator.setHistoryReplayPlayback(false, null)
+            return
+        }
+        val snap = st.historyPoints.sortedBy { it.timestampUtcMs }
+        if (snap.size < 2) return
+        val startProgress = st.historyReplayProgress?.takeIf { it < 0.99f } ?: 0f
+        coordinator.setHistoryReplayPlayback(true, snap)
+        coordinator.setHistoryReplayProgress(startProgress)
+        historyReplayJob?.cancel()
+        historyReplayJob = viewModelScope.launch {
+            var p = startProgress
+            while (coordinator.state.value.historyReplayPlaying && p < 1f) {
+                kotlinx.coroutines.delay(100L)
+                val cur = coordinator.state.value
+                if (!cur.historyReplayPlaying) break
+                p = (p + 0.012f * cur.historyReplaySpeed).coerceAtMost(1f)
+                coordinator.setHistoryReplayProgress(p)
+                if (p >= 1f) {
+                    coordinator.setHistoryReplayPlayback(false, null)
+                    break
+                }
+            }
+        }
+    }
+
+    fun cycleHistoryReplaySpeed() {
+        val cur = coordinator.state.value.historyReplaySpeed
+        val next = when (cur) {
+            1f -> 2f
+            2f -> 4f
+            else -> 1f
+        }
+        coordinator.setHistoryReplaySpeed(next)
+    }
+
+    fun clearProfileStatusBanner() {
+        coordinator.setProfileStatus(null, isError = false, processing = false)
+    }
+
+    fun schedulePairingClipboardClear(expectedUri: String, delayMs: Long = 60_000L) {
+        if (expectedUri.isBlank()) return
+        container.appScope.launch(Dispatchers.Main) {
+            kotlinx.coroutines.delay(delayMs)
+            runCatching {
+                val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                val curText = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+                if (curText == expectedUri) {
+                    cm.clearPrimaryClip()
+                }
+            }
+        }
     }
 
     fun setHistoryExpanded(expanded: Boolean) {
@@ -619,6 +877,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun wipeHistoryNow() {
+        historyReplayJob?.cancel()
+        historyReplayJob = null
+        coordinator.setHistoryReplayPlayback(false, null)
+        coordinator.setHistoryReplayProgress(null)
         viewModelScope.launch(Dispatchers.IO) {
             container.movementHistoryRecorder().wipeAllHistory()
         }
@@ -644,8 +906,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private var offlinePrefetchJob: Job? = null
+
+    fun prefetchOfflineCityMap(radiusKm: Double = 3.0) {
+        val st = coordinator.state.value
+        val centerLat = st.selfLat ?: st.partnerState?.lat
+        val centerLng = st.selfLng ?: st.partnerState?.lng
+        if (centerLat == null || centerLng == null) {
+            coordinator.setOfflineCacheState("Дождитесь GPS-позиции перед загрузкой карты района", null)
+            return
+        }
+        val resolved = MapTilePolicy.resolveStyleSource(st.settings.mapProvider, st.settings.customMapStyleUrl)
+        val styleUrl = when (resolved) {
+            is ResolvedMapStyle.Uri -> resolved.styleUri
+            is ResolvedMapStyle.Json -> {
+                coordinator.setOfflineCacheState("Оффлайн-кэш поддерживается только для векторных стилей OpenFreeMap / Custom", null)
+                return
+            }
+        }
+        offlinePrefetchJob?.cancel()
+        coordinator.setOfflineCacheState("Подготовка кэша карты…", 0f)
+        offlinePrefetchJob = viewModelScope.launch {
+            val res = OfflineMapPrefetcher.prefetchAround(
+                context = getApplication(),
+                styleUrl = styleUrl,
+                centerLat = centerLat,
+                centerLng = centerLng,
+                radiusKm = radiusKm,
+                tilesOverTor = st.settings.tilesOverTor,
+                torProxyConfig = st.torHttpProxyConfig,
+                onProgress = { done, total ->
+                    val frac = if (total > 0) done.toFloat() / total.toFloat() else 0f
+                    coordinator.setOfflineCacheState("Кэш карты: $done / $total ресурсов", frac)
+                },
+            )
+            coordinator.setOfflineCacheState(res.message, null)
+            coordinator.incrementTileReloadTrigger()
+        }
+    }
+
+    fun cancelOfflinePrefetch() {
+        offlinePrefetchJob?.cancel()
+        offlinePrefetchJob = null
+        coordinator.setOfflineCacheState("Загрузка кэша отменена", null)
+    }
+
     fun openOemBatteryAndAutostart(context: Context) {
-        OemAutostartNavigator.launchBestSettingsScreen(context)
+        if (OemAutostartNavigator.launchBestSettingsScreen(context)) {
+            coordinator.updateAppSettings { it.copy(oemAutostartReviewed = true) }
+        }
     }
 
     fun handleIncomingPairingUri(rawUri: String?) {
@@ -658,6 +967,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val err = coordinator.state.value.pairingError
                 if (err == null) {
                     coordinator.showStatusBanner("Код партнёра загружен — завершите связывание на экране пары")
+                    coordinator.navigate(AppDestination.PAIRING)
                 } else {
                     coordinator.showStatusBanner(err)
                 }
@@ -671,36 +981,100 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         startPeerAndTrackingIfReady()
     }
 
-    fun confirmOverwritePairingAndStop() {
+    private suspend fun clearPairLocalState() {
         val ctx = getApplication<Application>()
         runCatching { ctx.stopService(LocationForegroundService.startIntent(ctx)) }
-        container.wakeScheduler.cancel()
+        container.wakeScheduler.cancelAll()
+        container.pulseNotifications.resetAndCancelAll()
+        container.clearRecentPulses()
         channelManager.stopAll()
-        viewModelScope.launch(Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
             runCatching {
                 container.partnerDao().clear()
-                container.outboxRepository().let { container.database.outboxDao().clear() }
+                container.sharedPlaceDao().clear()
+                container.database.outboxDao().clear()
                 container.movementHistoryRecorder().wipeAllHistory()
+                val writable = container.database.openHelper.writableDatabase
+                writable.query("PRAGMA wal_checkpoint(TRUNCATE)").close()
+                writable.execSQL("VACUUM")
                 File(ctx.filesDir, "partner_avatar.webp").delete()
+                File(ctx.filesDir, "partner_avatar.enc").delete()
+                listOf("", "-wal", "-shm", "-journal").forEach { suffix ->
+                    File(ctx.filesDir, "mbgl-offline.db$suffix").delete()
+                }
+                MapTileCacheProvider.resetAndDelete(ctx)
             }
         }
-        coordinator.confirmOverwritePairing()
+    }
+
+    fun setDiagnosticModeEnabled(enabled: Boolean) {
+        updateSettingsAndApply { it.copy(diagnosticModeEnabled = enabled) }
+        container.diagnosticLogger.setLoggingEnabled(enabled)
+    }
+
+    fun prepareDiagnosticExportPreview(onReady: (DiagnosticExportPreview) -> Unit) {
+        viewModelScope.launch {
+            val preview = withContext(Dispatchers.IO) { container.diagnosticExporter.preparePreview() }
+            onReady(preview)
+        }
+    }
+
+    fun exportDiagnosticReport(hostContext: Context, onResult: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            val msg = when (val res = withContext(Dispatchers.IO) { container.diagnosticExporter.buildVerifiedZipReport() }) {
+                is DiagnosticExportResult.Ready -> {
+                    val ok = container.diagnosticExporter.launchShareIntent(hostContext, res)
+                    if (ok) {
+                        "Архив сформирован (${res.includedFiles.size} файлов). Выберите WhatsApp, Telegram или приложение для сохранения."
+                    } else {
+                        "Не найдено приложение для отправки ZIP-архива"
+                    }
+                }
+                is DiagnosticExportResult.Failed -> res.reason
+            }
+            onResult(msg)
+        }
+    }
+
+    fun saveDiagnosticZipToUri(destinationUri: Uri, onResult: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                when (val res = container.diagnosticExporter.buildVerifiedZipReport()) {
+                    is DiagnosticExportResult.Ready -> {
+                        try {
+                            getApplication<Application>().contentResolver.openOutputStream(destinationUri)?.use { out ->
+                                res.zipFile.inputStream().use { inp -> inp.copyTo(out) }
+                            } ?: error("Не удалось открыть выбранный файл")
+                            "Отчёт сохранён (${res.includedFiles.size} файлов, проверка приватности пройдена)."
+                        } catch (err: Throwable) {
+                            "Ошибка сохранения: ${err.localizedMessage ?: err.javaClass.simpleName}"
+                        } finally {
+                            runCatching { res.zipFile.delete() }
+                        }
+                    }
+                    is DiagnosticExportResult.Failed -> res.reason
+                }
+            }
+            onResult(msg)
+        }
+    }
+
+    fun clearDiagnosticLogs() {
+        container.diagnosticLogger.clearLogs()
+    }
+
+    fun confirmOverwritePairingAndStop() {
+        viewModelScope.launch {
+            clearPairLocalState()
+            coordinator.confirmOverwritePairing()
+        }
     }
 
     fun resetPairingAndRestartTor() {
-        val ctx = getApplication<Application>()
-        runCatching { ctx.stopService(LocationForegroundService.startIntent(ctx)) }
-        container.wakeScheduler.cancel()
-        channelManager.stopAll()
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                container.partnerDao().clear()
-                container.database.outboxDao().clear()
-                container.movementHistoryRecorder().wipeAllHistory()
-                File(ctx.filesDir, "partner_avatar.webp").delete()
-            }
+        viewModelScope.launch {
+            clearPairLocalState()
+            coordinator.resetPairing()
         }
-        coordinator.resetPairing()
     }
 
     fun wipeAllData() {
@@ -712,7 +1086,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 container.wipeAllData()
                 coordinator.resetAfterWipe()
             }
-            coordinator.ensureIdentityKeys()
         }
     }
 

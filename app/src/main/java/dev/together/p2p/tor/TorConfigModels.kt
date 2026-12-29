@@ -65,6 +65,32 @@ object TorBootstrapCascadePolicy {
         }
         return selectTransport(mode = mode, directElapsedMs = 0L, customBridges = customBridges)
     }
+
+    fun stepKey(step: TransportStep): String = when (step) {
+        TransportStep.DIRECT -> "DIRECT"
+        TransportStep.SNOWFLAKE -> "SNOWFLAKE"
+        is TransportStep.OBFS4 -> "OBFS4"
+    }
+
+    /**
+     * Selects the next untried transport in `AUTO` cascade so dead custom obfs4 bridges
+     * or an expired cached `lastWorkingStep` automatically fail over to built-in Snowflake
+     * (and direct fallback if bridges fail).
+     */
+    fun nextCascadeStep(
+        mode: StoredBridgeMode,
+        triedKeys: Set<String>,
+        customBridges: List<String>,
+    ): TransportStep? {
+        if (mode != StoredBridgeMode.AUTO) return null
+        val cleanCustom = customBridges.map { it.trim() }.filter { it.isNotEmpty() }
+        val candidates = buildList {
+            if (cleanCustom.isNotEmpty()) add(TransportStep.OBFS4(cleanCustom))
+            add(TransportStep.SNOWFLAKE)
+            add(TransportStep.DIRECT)
+        }
+        return candidates.firstOrNull { stepKey(it) !in triedKeys }
+    }
 }
 
 data class HiddenServiceSpec(
@@ -111,9 +137,9 @@ object HiddenServicePlanner {
                 selfServices = listOf(
                     HiddenServiceSpec(
                         epochIndex = 0L,
-                        onionSeed32 = selfIdentity.ed25519PrivateSeed,
+                        onionSeed32 = selfIdentity.ed25519PrivateSeed.copyOf(),
                         onionAddress = selfAddr,
-                        partnerClientAuthPub32 = pairConfig.partnerClientAuthX25519Pub,
+                        partnerClientAuthPub32 = pairConfig.partnerClientAuthX25519Pub.copyOf(),
                     )
                 ),
                 partnerAddresses = listOf(pairConfig.partnerOnionAddress),
@@ -163,22 +189,18 @@ object TorHiddenServiceFiles {
         val pubKey = Ed25519PrivateKeyParameters(spec.onionSeed32, 0).generatePublicKey().encoded
 
         val secretFile = File(hsDir, "hs_ed25519_secret_key")
-        secretFile.writeBytes(SECRET_HEADER + expanded)
+        TorFilePermissions.writeOwnerOnlyBytes(secretFile, SECRET_HEADER + expanded)
         expanded.fill(0)
-        restrictOwnerOnly(secretFile, isDir = false)
 
         val publicFile = File(hsDir, "hs_ed25519_public_key")
-        publicFile.writeBytes(PUBLIC_HEADER + pubKey)
-        restrictOwnerOnly(publicFile, isDir = false)
+        TorFilePermissions.writeOwnerOnlyBytes(publicFile, PUBLIC_HEADER + pubKey)
 
         val hostFile = File(hsDir, "hostname")
-        hostFile.writeText("${spec.onionAddress}\n", Charsets.US_ASCII)
-        restrictOwnerOnly(hostFile, isDir = false)
+        TorFilePermissions.writeOwnerOnlyBytes(hostFile, "${spec.onionAddress}\n".toByteArray(Charsets.US_ASCII))
 
         val authFile = File(authDir, "partner.auth")
         val authLine = "descriptor:x25519:${CryptoEngine.x25519KeyToTorBase32(spec.partnerClientAuthPub32)}\n"
-        authFile.writeText(authLine, Charsets.US_ASCII)
-        restrictOwnerOnly(authFile, isDir = false)
+        TorFilePermissions.writeOwnerOnlyBytes(authFile, authLine.toByteArray(Charsets.US_ASCII))
     }
 
     private fun restrictOwnerOnly(file: File, isDir: Boolean) =
@@ -186,6 +208,26 @@ object TorHiddenServiceFiles {
 }
 
 internal object TorFilePermissions {
+    fun writeOwnerOnlyBytes(target: File, bytes: ByteArray) {
+        target.parentFile?.let { parent ->
+            if (!parent.exists()) parent.mkdirs()
+            restrictOwnerOnly(parent, isDir = true)
+        }
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        if (tmp.exists()) tmp.delete()
+        tmp.createNewFile()
+        restrictOwnerOnly(tmp, isDir = false)
+        tmp.writeBytes(bytes)
+        restrictOwnerOnly(tmp, isDir = false)
+        if (!tmp.renameTo(target)) {
+            if (!target.exists()) target.createNewFile()
+            restrictOwnerOnly(target, isDir = false)
+            target.writeBytes(bytes)
+            tmp.delete()
+        }
+        restrictOwnerOnly(target, isDir = false)
+    }
+
     fun restrictOwnerOnly(file: File, isDir: Boolean) {
         file.setReadable(false, false)
         file.setReadable(true, true)
@@ -222,8 +264,10 @@ object TorClientAuthFiles {
         val b32Priv = CryptoEngine.x25519KeyToTorBase32(selfClientAuthPrivateKey32)
         for (host56 in hosts) {
             val file = File(authDir, "$host56.auth_private")
-            file.writeText("$host56:descriptor:x25519:$b32Priv\n", Charsets.US_ASCII)
-            TorFilePermissions.restrictOwnerOnly(file, isDir = false)
+            TorFilePermissions.writeOwnerOnlyBytes(
+                file,
+                "$host56:descriptor:x25519:$b32Priv\n".toByteArray(Charsets.US_ASCII),
+            )
         }
     }
 }

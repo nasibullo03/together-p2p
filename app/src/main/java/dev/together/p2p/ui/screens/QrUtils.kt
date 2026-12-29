@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.core.graphics.createBitmap
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -27,7 +28,7 @@ object QrUtils {
                     pixels[rowOffset + x] = if (matrix[x, y]) Color.BLACK else Color.WHITE
                 }
             }
-            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+            createBitmap(width, height).apply {
                 setPixels(pixels, 0, width, 0, 0, width, height)
             }
         }.getOrNull()

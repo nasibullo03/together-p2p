@@ -51,19 +51,21 @@ class LocationKalmanFilter {
         val clampedAcc = sample.accuracyMeters.coerceIn(3f, 500f)
 
         if (!initialized) {
-            initializeState(sample, clampedAcc, fixUtcMs)
+            initializeState(sample, clampedAcc, fixUtcMs, nowUtcMs)
             return currentSnapshot(sample, fixUtcMs)
         }
 
         val dtSec = resolveDtSeconds(sample, fixUtcMs)
         if (dtSec > 300.0) {
-            initializeState(sample, clampedAcc, fixUtcMs)
+            initializeState(sample, clampedAcc, fixUtcMs, nowUtcMs)
             return currentSnapshot(sample, fixUtcMs)
         }
 
         val distFromEstimate = GeoMath.distanceMeters(lat, lng, sample.lat, sample.lng)
         val impliedSpeed = (distFromEstimate / max(0.5, dtSec)).toFloat().coerceAtMost(45f)
-        val observedSpeed = if (sample.speedMps > 0.25f) sample.speedMps.coerceAtMost(50f) else impliedSpeed
+        val safeSampleSpeed = if (sample.speedMps.isFinite()) sample.speedMps.coerceAtLeast(0f) else 0f
+        val safeSampleBearing = if (sample.bearingDeg.isFinite()) sample.bearingDeg else 0f
+        val observedSpeed = if (safeSampleSpeed > 0.25f) safeSampleSpeed.coerceAtMost(50f) else impliedSpeed
 
         // Boost process noise when user genuinely accelerates past current uncertainty radius
         val baseNoiseMps = when {
@@ -72,30 +74,35 @@ class LocationKalmanFilter {
             distFromEstimate > max(20.0, 2.5 * sqrt(varianceM2)) && clampedAcc <= 20f -> 3.0f
             else -> 0.5f
         }
-        val predictedVariance = varianceM2 + dtSec * baseNoiseMps * baseNoiseMps
+        val sigmaDelta = baseNoiseMps * dtSec.coerceAtMost(30.0)
+        val predictedVariance = varianceM2 + sigmaDelta * sigmaDelta
         val measurementVariance = clampedAcc.toDouble() * clampedAcc.toDouble()
         val gain = (predictedVariance / (predictedVariance + measurementVariance)).coerceIn(0.05, 1.0)
 
         val prevLat = lat
         val prevLng = lng
         lat = prevLat + gain * (sample.lat - prevLat)
-        lng = prevLng + gain * (sample.lng - prevLng)
+        val dLng = ((sample.lng - prevLng + 540.0) % 360.0) - 180.0
+        lng = ((prevLng + gain * dLng + 540.0) % 360.0) - 180.0
         varianceM2 = ((1.0 - gain) * predictedVariance).coerceAtLeast(9.0)
 
         val prevElapsedNanos = lastElapsedNanos
         if (sample.elapsedRealtimeNanos > prevElapsedNanos || prevElapsedNanos <= 0L) {
             lastElapsedNanos = sample.elapsedRealtimeNanos
         }
-        if (fixUtcMs >= lastFixUtcMs) {
+        val monotonicUtcMs = if (fixUtcMs >= lastFixUtcMs) {
             lastFixUtcMs = fixUtcMs
+            fixUtcMs
+        } else {
+            lastFixUtcMs
         }
 
         val smoothedStepSpeed = (GeoMath.distanceMeters(prevLat, prevLng, lat, lng) / max(0.5, dtSec)).toFloat()
-        val rawSpeed = if (sample.speedMps > 0.2f) sample.speedMps else smoothedStepSpeed
+        val rawSpeed = if (safeSampleSpeed > 0.2f) safeSampleSpeed else smoothedStepSpeed
         smoothedSpeedMps = smoothedSpeedMps * 0.55f + rawSpeed.coerceAtMost(50f) * 0.45f
 
         val candidateBearing = when {
-            sample.bearingDeg != 0f && observedSpeed >= 0.6f -> sample.bearingDeg
+            safeSampleBearing != 0f && observedSpeed >= 0.6f -> safeSampleBearing
             GeoMath.distanceMeters(prevLat, prevLng, lat, lng) >= 4.0 ->
                 GeoMath.bearingDegrees(prevLat, prevLng, lat, lng)
             else -> null
@@ -112,10 +119,10 @@ class LocationKalmanFilter {
             }
         }
 
-        return currentSnapshot(sample, fixUtcMs)
+        return currentSnapshot(sample, monotonicUtcMs)
     }
 
-    private fun initializeState(sample: RawLocationSample, clampedAcc: Float, fixUtcMs: Long) {
+    private fun initializeState(sample: RawLocationSample, clampedAcc: Float, fixUtcMs: Long, nowUtcMs: Long) {
         initialized = true
         lat = sample.lat
         lng = sample.lng
@@ -124,12 +131,17 @@ class LocationKalmanFilter {
         if (sample.elapsedRealtimeNanos > prevElapsedNanos || prevElapsedNanos <= 0L) {
             lastElapsedNanos = sample.elapsedRealtimeNanos
         }
-        if (fixUtcMs >= lastFixUtcMs) {
+        val monotonicUtcMs = if (fixUtcMs >= lastFixUtcMs) {
             lastFixUtcMs = fixUtcMs
+            fixUtcMs
+        } else {
+            lastFixUtcMs
         }
-        smoothedSpeedMps = if (fixUtcMs < System.currentTimeMillis() - 60_000L) 0f else sample.speedMps.coerceIn(0f, 50f)
-        if (sample.bearingDeg != 0f) {
-            val rad = Math.toRadians(sample.bearingDeg.toDouble())
+        val safeSpeed = if (sample.speedMps.isFinite()) sample.speedMps.coerceIn(0f, 50f) else 0f
+        val safeBearing = if (sample.bearingDeg.isFinite()) sample.bearingDeg else 0f
+        smoothedSpeedMps = if (monotonicUtcMs < nowUtcMs - 60_000L) 0f else safeSpeed
+        if (safeBearing != 0f) {
+            val rad = Math.toRadians(safeBearing.toDouble())
             bearSin = sin(rad)
             bearCos = cos(rad)
             hasBearing = true
@@ -141,10 +153,11 @@ class LocationKalmanFilter {
     }
 
     private fun currentSnapshot(sample: RawLocationSample, fixUtcMs: Long): SmoothedFix {
+        val fallbackBearing = if (sample.bearingDeg.isFinite()) sample.bearingDeg else 0f
         val bearingOut = if (hasBearing) {
             GeoMath.normalizeAngleDeg(Math.toDegrees(atan2(bearSin, bearCos)))
         } else {
-            sample.bearingDeg
+            fallbackBearing
         }
         val state = when {
             smoothedSpeedMps >= 3.3f -> ActivityState.MOVING

@@ -1,6 +1,11 @@
 package dev.together.p2p.permissions
 
+import android.content.Context
 import android.provider.Settings
+import androidx.test.core.app.ApplicationProvider
+import androidx.work.ListenableWorker
+import androidx.work.testing.TestListenableWorkerBuilder
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -115,5 +120,13 @@ class BootRestoreWorkerTest {
         val infinixGuide = OemAutostartNavigator.buildAutostartGuide("INFINIX")
         assertTrue(infinixGuide.candidateIntents.isNotEmpty())
         assertFalse(infinixGuide.stepsText.isBlank())
+    }
+
+    @Test
+    fun realBootRestoreWorkerReturnsSuccessWhenUnpairedCleanEnvironment(): Unit = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val worker = TestListenableWorkerBuilder<BootRestoreWorker>(ctx).build()
+        val result = worker.doWork()
+        assertEquals(ListenableWorker.Result.success(), result)
     }
 }

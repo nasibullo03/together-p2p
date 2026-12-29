@@ -36,6 +36,7 @@ val VelvetPillText = Color(0xFFFFE4E6)
 
 val EmeraldOnline = Color(0xFF16A34A)
 val SapphireSelf = Color(0xFF2563EB)
+val AmberConnecting = Color(0xFFD97706)
 
 private val RomanticLightColors = lightColorScheme(
     primary = RubyRose,

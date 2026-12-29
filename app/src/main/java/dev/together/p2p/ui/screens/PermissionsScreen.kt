@@ -48,9 +48,17 @@ fun PermissionsScreen(
     onOpenOemAutostart: () -> Unit,
     onContinue: () -> Unit,
     modifier: Modifier = Modifier,
+    oemAutostartReviewed: Boolean = false,
 ) {
     val context = LocalContext.current
     val oemGuide = remember { OemAutostartNavigator.buildAutostartGuide() }
+    val totalRequired = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) 4 else 3
+    val grantedCount = listOfNotNull(
+        permissions.fineLocation,
+        permissions.backgroundLocation,
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) permissions.notifications else null,
+        permissions.batteryOptimizationIgnored || oemAutostartReviewed,
+    ).count { it }
 
     val locationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
@@ -78,6 +86,31 @@ fun PermissionsScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Шаг 3 из 4 · Разрешения",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Surface(
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
+                    color = if (grantedCount >= totalRequired) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
+                ) {
+                    Text(
+                        text = "Готово: $grantedCount из $totalRequired",
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+            }
             Text(
                 text = "Чтобы карта работала стабильно даже при свернутом приложении, выдайте необходимые разрешения по шагам.",
                 style = MaterialTheme.typography.bodyMedium,
@@ -147,7 +180,14 @@ fun PermissionsScreen(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.weight(1f),
                         )
-                        StatusChip(granted = permissions.batteryOptimizationIgnored)
+                        StatusChip(granted = permissions.batteryOptimizationIgnored || oemAutostartReviewed)
+                    }
+                    if (oemAutostartReviewed && !permissions.batteryOptimizationIgnored) {
+                        Text(
+                            text = "Настройки автозапуска открывались — при желании отключите экономию батареи.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
                     }
                     Text(
                         text = oemGuide.stepsText,

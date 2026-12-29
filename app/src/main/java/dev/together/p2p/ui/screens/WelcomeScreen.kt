@@ -84,6 +84,11 @@ fun WelcomeScreen(
                     )
                 }
                 Text(
+                    text = "Шаг 1 из 4 · Знакомство",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
                     text = "Приватная карта для двоих без серверов, аккаунтов и рекламы",
                     style = MaterialTheme.typography.titleMedium,
                 )

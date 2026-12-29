@@ -12,6 +12,9 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.util.LruCache
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
+import androidx.core.graphics.toColorInt
 import java.io.File
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -22,7 +25,7 @@ import kotlin.math.roundToInt
  * so MapLibre never depends on remote font PBF glyphs.
  */
 class MapMarkerBitmapRenderer(private val density: Float) {
-    private val cache = object : LruCache<String, Bitmap>(32) {
+    private val cache = object : LruCache<String, Bitmap>(128) {
         override fun entryRemoved(evicted: Boolean, key: String?, oldValue: Bitmap?, newValue: Bitmap?) {
             // Leave bitmaps to GC safely so MapLibre native Style doesn't sample recycled pixels
         }
@@ -39,6 +42,7 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         isOnline: Boolean,
         isPaused: Boolean,
         batteryPct: Int?,
+        preDecodedAvatar: Bitmap? = null,
     ): Bitmap {
         cache.get(cacheKey)?.let { return it }
 
@@ -59,7 +63,7 @@ class MapMarkerBitmapRenderer(private val density: Float) {
             }
         }
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#2A1520")
+            color = "#2A1520".toColorInt()
             textSize = dp(11f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
@@ -69,16 +73,16 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         val totalW = (maxOf(avatarDiameter, pillW) + sidePad * 2f).roundToInt()
         val totalH = (topPad + avatarDiameter + pointerH + dp(4f) + pillH + dp(4f)).roundToInt()
 
-        val bmp = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+        val bmp = createBitmap(totalW, totalH)
         val canvas = Canvas(bmp)
         val cx = totalW / 2f
         val cy = topPad + avatarDiameter / 2f
         val r = avatarDiameter / 2f
 
         val ringColor = when {
-            isPaused -> Color.parseColor("#9E8E96")
-            isSelf -> Color.parseColor("#2563EB")
-            else -> Color.parseColor("#E11D48")
+            isPaused -> "#9E8E96".toColorInt()
+            isSelf -> "#2563EB".toColorInt()
+            else -> "#E11D48".toColorInt()
         }
 
         // Shadow + outer white halo + colored ring
@@ -111,6 +115,7 @@ class MapMarkerBitmapRenderer(private val density: Float) {
             label = cleanName,
             isSelf = isSelf,
             isPaused = isPaused,
+            preDecodedAvatar = preDecodedAvatar,
         )
 
         // Online / Paused badge at bottom-right of portrait
@@ -120,9 +125,9 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         canvas.drawCircle(dotX, dotY, dotR + dp(1.5f), whitePaint)
         val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = when {
-                isPaused -> Color.parseColor("#9CA3AF")
-                isOnline -> Color.parseColor("#16A34A")
-                else -> Color.parseColor("#F59E0B")
+                isPaused -> "#9CA3AF".toColorInt()
+                isOnline -> "#16A34A".toColorInt()
+                else -> "#F59E0B".toColorInt()
             }
         }
         canvas.drawCircle(dotX, dotY, dotR, dotPaint)
@@ -157,6 +162,8 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         partnerAvatarPath: String?,
         selfAvatarSha256: String? = null,
         partnerAvatarSha256: String? = null,
+        preDecodedSelfAvatar: Bitmap? = null,
+        preDecodedPartnerAvatar: Bitmap? = null,
     ): Bitmap {
         val key = "together|$selfName|$selfAvatarSha256|$selfAvatarPath|$partnerName|$partnerAvatarSha256|$partnerAvatarPath"
         cache.get(key)?.let { return it }
@@ -172,7 +179,7 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         val topPad = dp(8f)
 
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#4C0519")
+            color = "#4C0519".toColorInt()
             textSize = dp(11.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
@@ -181,7 +188,7 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         val width = maxOf(pillW + dp(16f), sep + avatarD + dp(24f)).roundToInt()
         val height = (topPad + avatarD + dp(14f) + pillH + dp(6f)).roundToInt()
 
-        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val bmp = createBitmap(width, height)
         val canvas = Canvas(bmp)
         val cx = width / 2f
         val cy = topPad + r
@@ -199,19 +206,19 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         )
 
         val whitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
-        val rosePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E11D48") }
+        val rosePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = "#E11D48".toColorInt() }
         val leftX = cx - sep / 2f
         val rightX = cx + sep / 2f
 
         // Self circle (left)
         canvas.drawCircle(leftX, cy, r + dp(3f), whitePaint)
-        canvas.drawCircle(leftX, cy, r + dp(1.2f), Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2563EB") })
-        drawAvatarOrMonogram(canvas, leftX, cy, r - dp(1.5f), selfAvatarPath, sName, isSelf = true, isPaused = false)
+        canvas.drawCircle(leftX, cy, r + dp(1.2f), Paint(Paint.ANTI_ALIAS_FLAG).apply { color = "#2563EB".toColorInt() })
+        drawAvatarOrMonogram(canvas, leftX, cy, r - dp(1.5f), selfAvatarPath, sName, isSelf = true, isPaused = false, preDecodedAvatar = preDecodedSelfAvatar)
 
         // Partner circle (right)
         canvas.drawCircle(rightX, cy, r + dp(3f), whitePaint)
         canvas.drawCircle(rightX, cy, r + dp(1.2f), rosePaint)
-        drawAvatarOrMonogram(canvas, rightX, cy, r - dp(1.5f), partnerAvatarPath, pName, isSelf = false, isPaused = false)
+        drawAvatarOrMonogram(canvas, rightX, cy, r - dp(1.5f), partnerAvatarPath, pName, isSelf = false, isPaused = false, preDecodedAvatar = preDecodedPartnerAvatar)
 
         // Central Ruby Heart medallion joining both
         val heartR = dp(12f)
@@ -222,11 +229,11 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         // Capsule label below
         val pillTop = topPad + avatarD + dp(10f)
         val pillRect = RectF(cx - pillW / 2f, pillTop, cx + pillW / 2f, pillTop + pillH)
-        val pillBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFF1F2") }
+        val pillBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = "#FFF1F2".toColorInt() }
         val pillStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = dp(1.2f)
-            color = Color.parseColor("#FDA4AF")
+            color = "#FDA4AF".toColorInt()
         }
         canvas.drawRoundRect(pillRect, pillH / 2f, pillH / 2f, pillBg)
         canvas.drawRoundRect(pillRect, pillH / 2f, pillH / 2f, pillStroke)
@@ -244,24 +251,24 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         cache.get(key)?.let { return it }
 
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (isTogether) Color.WHITE else Color.parseColor("#9F1239")
+            color = if (isTogether) Color.WHITE else "#9F1239".toColorInt()
             textSize = dp(11.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
         }
         val w = (textPaint.measureText(label) + dp(20f)).roundToInt().coerceAtLeast(dpInt(54f))
         val h = dpInt(24f)
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val bmp = createBitmap(w, h)
         val canvas = Canvas(bmp)
         val rect = RectF(dp(1f), dp(1f), w - dp(1f), h - dp(1f))
 
         val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (isTogether) Color.parseColor("#E11D48") else Color.argb(242, 255, 241, 242)
+            color = if (isTogether) "#E11D48".toColorInt() else Color.argb(242, 255, 241, 242)
         }
         val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = dp(1f)
-            color = if (isTogether) Color.WHITE else Color.parseColor("#FB7185")
+            color = if (isTogether) Color.WHITE else "#FB7185".toColorInt()
         }
         canvas.drawRoundRect(rect, rect.height() / 2f, rect.height() / 2f, bg)
         canvas.drawRoundRect(rect, rect.height() / 2f, rect.height() / 2f, stroke)
@@ -282,14 +289,17 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         label: String,
         isSelf: Boolean,
         isPaused: Boolean,
+        preDecodedAvatar: Bitmap? = null,
     ) {
-        val decoded = decodeAvatarSafely(avatarPath, (radius * 2.2f).roundToInt().coerceAtLeast(64))
+        val ownsDecoded = preDecodedAvatar == null
+        val decoded = preDecodedAvatar ?: decodeAvatarSafely(avatarPath, (radius * 2.2f).roundToInt().coerceAtLeast(64))
         if (decoded != null) {
             val size = min(decoded.width, decoded.height)
             val xOff = (decoded.width - size) / 2
             val yOff = (decoded.height - size) / 2
             val square = Bitmap.createBitmap(decoded, xOff, yOff, size, size)
-            val scaled = Bitmap.createScaledBitmap(square, (radius * 2f).roundToInt().coerceAtLeast(16), (radius * 2f).roundToInt().coerceAtLeast(16), true)
+            val targetScaled = (radius * 2f).roundToInt().coerceAtLeast(16)
+            val scaled = square.scale(targetScaled, targetScaled)
             val shader = BitmapShader(scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
             val matrix = android.graphics.Matrix().apply {
                 setTranslate(cx - radius, cy - radius)
@@ -301,20 +311,20 @@ class MapMarkerBitmapRenderer(private val density: Float) {
             }
             canvas.drawCircle(cx, cy, radius, paint)
             if (square !== decoded) square.recycle()
-            if (scaled !== square) scaled.recycle()
-            decoded.recycle()
+            if (scaled !== square && scaled !== decoded) scaled.recycle()
+            if (ownsDecoded) decoded.recycle()
             return
         }
 
         val cStart = when {
-            isPaused -> Color.parseColor("#CBD5E1")
-            isSelf -> Color.parseColor("#3B82F6")
-            else -> Color.parseColor("#FB7185")
+            isPaused -> "#CBD5E1".toColorInt()
+            isSelf -> "#3B82F6".toColorInt()
+            else -> "#FB7185".toColorInt()
         }
         val cEnd = when {
-            isPaused -> Color.parseColor("#94A3B8")
-            isSelf -> Color.parseColor("#1D4ED8")
-            else -> Color.parseColor("#E11D48")
+            isPaused -> "#94A3B8".toColorInt()
+            isSelf -> "#1D4ED8".toColorInt()
+            else -> "#E11D48".toColorInt()
         }
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = LinearGradient(cx, cy - radius, cx, cy + radius, cStart, cEnd, Shader.TileMode.CLAMP)
@@ -351,23 +361,8 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         canvas.drawPath(p, paint)
     }
 
-    private fun decodeAvatarSafely(path: String?, targetPx: Int): Bitmap? {
-        if (path.isNullOrBlank()) return null
-        val f = File(path)
-        if (!f.exists() || f.length() <= 0L) return null
-        return runCatching {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(f.absolutePath, bounds)
-            val minDim = min(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
-            var sample = 1
-            while ((minDim / (sample * 2)) >= targetPx) {
-                sample *= 2
-            }
-            BitmapFactory.Options().apply { inSampleSize = sample }.let {
-                BitmapFactory.decodeFile(f.absolutePath, it)
-            }
-        }.getOrNull()
-    }
+    fun decodeAvatarSafely(path: String?, targetPx: Int): Bitmap? =
+        dev.together.p2p.storage.AvatarProcessor.decodeAvatarBitmap(path, targetPx)
 
     fun renderSharedPlacePin(
         cacheKey: String,
@@ -380,7 +375,7 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         val label = "$cleanEmoji $cleanName"
 
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#881337")
+            color = "#881337".toColorInt()
             textSize = dp(11f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
@@ -392,7 +387,7 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         val totalW = (pillW + pad * 2f).roundToInt()
         val totalH = (pillH + pad * 2f).roundToInt()
 
-        val bmp = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+        val bmp = createBitmap(totalW, totalH)
         val canvas = Canvas(bmp)
         val rect = RectF(pad, pad, pad + pillW, pad + pillH)
         val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(45, 30, 10, 20) }
@@ -400,7 +395,7 @@ class MapMarkerBitmapRenderer(private val density: Float) {
         val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = dp(1.2f)
-            color = Color.parseColor("#FDA4AF")
+            color = "#FDA4AF".toColorInt()
         }
         canvas.drawRoundRect(RectF(rect.left, rect.top + dp(1f), rect.right, rect.bottom + dp(1f)), pillH / 2f, pillH / 2f, shadow)
         canvas.drawRoundRect(rect, pillH / 2f, pillH / 2f, bg)

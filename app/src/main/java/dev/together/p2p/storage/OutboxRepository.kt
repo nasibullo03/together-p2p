@@ -9,6 +9,7 @@ data class QueuedMessage(
 
 class OutboxRepository(
     private val outboxDao: OutboxDao,
+    private val checkpointDb: (() -> Unit)? = null,
 ) {
     suspend fun enqueueLatestLocation(
         packet: PeerMessage.LocationPacket,
@@ -127,6 +128,7 @@ class OutboxRepository(
 
     suspend fun purgeExpired(nowUtcMs: Long = System.currentTimeMillis()) {
         outboxDao.deleteExpired(nowUtcMs)
+        checkpointDb?.invoke()
     }
 
     private companion object {

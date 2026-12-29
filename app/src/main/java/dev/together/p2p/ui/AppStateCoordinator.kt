@@ -1,11 +1,15 @@
 package dev.together.p2p.ui
 
+import dev.together.p2p.BuildConfig
+import dev.together.p2p.PulseLogEntry
 import dev.together.p2p.crypto.ClientAuthKeyPair
 import dev.together.p2p.crypto.CryptoEngine
 import dev.together.p2p.crypto.IdentityKeys
 import dev.together.p2p.crypto.PairBundle
 import dev.together.p2p.crypto.PairingCodec
 import dev.together.p2p.crypto.SasVerifier
+import dev.together.p2p.location.RomanticDaySummary
+import dev.together.p2p.location.RomanticStatsCalculator
 import dev.together.p2p.location.TrackingMode
 import dev.together.p2p.map.HistoryOwnerFilter
 import dev.together.p2p.map.MapProvider
@@ -25,6 +29,7 @@ import dev.together.p2p.storage.SecurePrefsStore
 import dev.together.p2p.storage.SelfProfile
 import dev.together.p2p.storage.SharedPlaceEntity
 import dev.together.p2p.storage.StoredMapProvider
+import dev.together.p2p.tor.TorHttpProxyConfig
 import dev.together.p2p.tor.TorStatus
 import dev.together.p2p.updater.UpdateState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +46,7 @@ enum class AppDestination {
     PAIRING,
     MAIN_MAP,
     SETTINGS,
+    DIAGNOSTIC,
 }
 
 enum class PairingStep {
@@ -52,7 +58,7 @@ enum class PairingStep {
 data class UiSettingsModel(
     val disclosureAccepted: Boolean = false,
     val mapProvider: MapProvider = MapProvider.MAPLIBRE_OPENFREEMAP_LIGHT,
-    val tilesOverTor: Boolean = false,
+    val tilesOverTor: Boolean = true,
     val customMapStyleUrl: String = "",
     val appSettings: AppSettings = AppSettings(),
 ) {
@@ -82,6 +88,7 @@ data class AppUiState(
     val selfAccuracy: Float = 20f,
     val torStatus: TorStatus = TorStatus.STOPPED,
     val torSocksPort: Int? = null,
+    val torHttpProxyConfig: TorHttpProxyConfig? = null,
     val peerConnected: Boolean = false,
     val sessionFingerprint: String? = null,
     val sessionCreatedAtMs: Long? = null,
@@ -100,13 +107,24 @@ data class AppUiState(
     val selfBatteryPct: Int? = null,
     val selfActivityState: ActivityState = ActivityState.STILL,
     val historyPoints: List<MovementPointEntity> = emptyList(),
+    val historySummary: RomanticDaySummary = RomanticDaySummary(0, 0.0, 0.0),
     val historyFilter: HistoryOwnerFilter = HistoryOwnerFilter.BOTH,
     val historyWindowHours: Int = 24,
     val historyReplayProgress: Float? = null,
+    val historyReplayPlaying: Boolean = false,
+    val historyReplaySpeed: Float = 1f,
+    val historyPlaybackSnapshot: List<MovementPointEntity>? = null,
     val historyExpanded: Boolean = false,
     val tileReloadTrigger: Int = 0,
     val sharedPlaces: List<SharedPlaceEntity> = emptyList(),
     val partnerSupportsV3: Boolean = false,
+    val profileStatusMessage: String? = null,
+    val profileStatusIsError: Boolean = false,
+    val avatarProcessing: Boolean = false,
+    val recentPulses: List<PulseLogEntry> = emptyList(),
+    val offlineCacheStatus: String? = null,
+    val offlineCacheProgress: Float? = null,
+    val openHistoryRetentionPicker: Boolean = false,
 ) {
     val canFinalizeMutualExchange: Boolean
         get() = importedPartnerBundle != null && selfCodeShared
@@ -155,15 +173,42 @@ class AppStateCoordinator(
         _state.update { it.copy(destination = dest) }
     }
 
+    fun openSettingsHistoryRetention() {
+        _state.update { it.copy(destination = AppDestination.SETTINGS, openHistoryRetentionPicker = true) }
+    }
+
+    fun consumeOpenHistoryRetentionPicker() {
+        _state.update { it.copy(openHistoryRetentionPicker = false) }
+    }
+
     fun ensureIdentityKeys(): Pair<IdentityKeys, ClientAuthKeyPair> {
+        if (prefsStore.isVaultLoadFailed) {
+            val fallbackId = CryptoEngine.generateIdentityKeys()
+            val fallbackCa = CryptoEngine.generateClientAuthKeyPair()
+            _state.update {
+                it.copy(
+                    selfPairUri = "",
+                    pairingError = "Хранилище ключей Android Keystore недоступно — повторите попытку разблокировки",
+                )
+            }
+            return fallbackId to fallbackCa
+        }
         val existing = prefsStore.loadIdentityKeys()
         val pair = existing ?: (CryptoEngine.generateIdentityKeys() to CryptoEngine.generateClientAuthKeyPair()).also {
-            prefsStore.saveIdentityKeys(it.first, it.second)
+            if (!prefsStore.saveIdentityKeysSafely(it.first, it.second)) {
+                _state.update { st ->
+                    st.copy(
+                        selfPairUri = "",
+                        pairingError = "Не удалось сохранить ключи в Android Keystore",
+                    )
+                }
+                return it
+            }
         }
         val onion = CryptoEngine.ed25519SeedToTorV3Address(pair.first.ed25519PrivateSeed)
         val selfNonce = prefsStore.getOrCreatePendingSelfNonce()
         val bundle = PairBundle(
-            version = 1,
+            version = PairingCodec.CURRENT_VERSION,
             identityX25519Pub = pair.first.x25519Public,
             identityEd25519Pub = pair.first.ed25519Public,
             clientAuthX25519Pub = pair.second.publicKey,
@@ -178,7 +223,10 @@ class AppStateCoordinator(
 
     fun acceptProminentDisclosure() {
         val updated = prefsStore.loadSettings().copy(disclosureAccepted = true)
-        prefsStore.saveSettings(updated)
+        if (!prefsStore.saveSettings(updated)) {
+            _state.update { it.copy(pairingError = "Хранилище ключей недоступно") }
+            return
+        }
         _state.update { it.copy(settings = updated.toUiModel(), destination = AppDestination.PERMISSIONS) }
     }
 
@@ -201,7 +249,16 @@ class AppStateCoordinator(
             avatarSha256 = if (clearAvatar) null else (avatarSha256 ?: _state.value.profile.avatarSha256),
             avatarPath = if (clearAvatar) null else (avatarPath ?: _state.value.profile.avatarPath),
         )
-        prefsStore.saveProfile(profile)
+        if (!prefsStore.saveProfile(profile)) {
+            _state.update {
+                it.copy(
+                    profileStatusMessage = "Хранилище заблокировано — профиль не сохранён",
+                    profileStatusIsError = true,
+                    avatarProcessing = false,
+                )
+            }
+            return
+        }
         _state.update { it.copy(profile = profile) }
     }
 
@@ -227,18 +284,32 @@ class AppStateCoordinator(
     fun finalizeMutualExchange() {
         val bundle = _state.value.importedPartnerBundle ?: return
         if (!_state.value.selfCodeShared) return
-        val (selfId, _) = ensureIdentityKeys()
+        if (prefsStore.isVaultLoadFailed) {
+            _state.update { it.copy(pairingError = "Хранилище ключей недоступно — сопряжение невозможно") }
+            return
+        }
+        val (selfId, selfCa) = ensureIdentityKeys()
         val selfNonce = prefsStore.getOrCreatePendingSelfNonce()
+        val selfOnion = CryptoEngine.ed25519SeedToTorV3Address(selfId.ed25519PrivateSeed)
         val rootSecret = runCatching {
-            CryptoEngine.derivePairRootSecret(
+            require(bundle.version >= PairingCodec.CURRENT_VERSION) {
+                "Outdated or downgraded pairing bundle version: ${bundle.version}"
+            }
+            CryptoEngine.derivePairRootSecretV2(
                 selfX25519Priv = selfId.x25519Private,
                 selfX25519Pub = selfId.x25519Public,
                 partnerX25519Pub = bundle.identityX25519Pub,
+                selfEd25519Pub = selfId.ed25519Public,
+                partnerEd25519Pub = bundle.identityEd25519Pub,
+                selfClientAuthPub = selfCa.publicKey,
+                partnerClientAuthPub = bundle.clientAuthX25519Pub,
+                selfOnionAddress = selfOnion,
+                partnerOnionAddress = bundle.onionAddress,
                 selfNonce = selfNonce,
                 partnerNonce = bundle.pairingNonce,
             )
         }.getOrElse {
-            _state.update { it.copy(pairingError = "Недействительный или повреждённый ключ партнёра") }
+            _state.update { it.copy(pairingError = "Устаревший, пониженный или повреждённый код партнёра") }
             return
         }
         val roleTag = if (CryptoEngine.compareBytes(selfId.x25519Public, bundle.identityX25519Pub) < 0) {
@@ -286,6 +357,13 @@ class AppStateCoordinator(
     fun resetPairing() {
         prefsStore.clearPairConfig()
         prefsStore.rotatePendingSelfNonce()
+        updateAppSettings { cur ->
+            cur.copy(
+                isInvisiblePaused = false,
+                invisibleUntilUtcMs = 0L,
+                partnerSupportsV3 = false,
+            )
+        }
         pendingDerivedConfig = null
         _state.update {
             it.copy(
@@ -295,6 +373,7 @@ class AppStateCoordinator(
                 sasDigits = null,
                 sasEmojis = emptyList(),
                 pairingError = null,
+                pingStatusBanner = null,
             )
         }
         ensureIdentityKeys()
@@ -323,6 +402,7 @@ class AppStateCoordinator(
             seqId = prefsStore.nextSeqId(),
             pulseType = PulseType.PING_NOW,
             timestampUtcMs = System.currentTimeMillis(),
+            protocolCaps = PeerMessage.CURRENT_PROTOCOL_CAPS,
         )
         outboxProvider().enqueuePulse(pulse)
         val deliveredImmediately = if (isPeerConnected) sendNow(pulse) else false
@@ -334,14 +414,35 @@ class AppStateCoordinator(
         _state.update { it.copy(pingStatusBanner = msg) }
     }
 
-    fun setTrackingMode(mode: TrackingMode) {
+    fun setTrackingMode(mode: TrackingMode, pauseDurationMs: Long? = null) {
         updateAppSettings { cur ->
             when (mode) {
-                TrackingMode.LIVE -> cur.copy(liveModeEnabled = true, isInvisiblePaused = false)
-                TrackingMode.PAUSED -> cur.copy(liveModeEnabled = false, isInvisiblePaused = true)
-                TrackingMode.BALANCED_BACKGROUND -> cur.copy(liveModeEnabled = false, isInvisiblePaused = false)
+                TrackingMode.LIVE -> cur.copy(liveModeEnabled = true, isInvisiblePaused = false, invisibleUntilUtcMs = 0L)
+                TrackingMode.PAUSED -> {
+                    val resumeAt = pauseDurationMs?.takeIf { it > 0L }?.let { System.currentTimeMillis() + it } ?: 0L
+                    cur.copy(liveModeEnabled = false, isInvisiblePaused = true, invisibleUntilUtcMs = resumeAt)
+                }
+                TrackingMode.BALANCED_BACKGROUND -> cur.copy(liveModeEnabled = false, isInvisiblePaused = false, invisibleUntilUtcMs = 0L)
             }
         }
+    }
+
+    fun setProfileStatus(message: String?, isError: Boolean = false, processing: Boolean = false) {
+        _state.update {
+            it.copy(
+                profileStatusMessage = message,
+                profileStatusIsError = isError,
+                avatarProcessing = processing,
+            )
+        }
+    }
+
+    fun setRecentPulses(entries: List<PulseLogEntry>) {
+        _state.update { it.copy(recentPulses = entries) }
+    }
+
+    fun setOfflineCacheState(status: String?, progress: Float?) {
+        _state.update { it.copy(offlineCacheStatus = status, offlineCacheProgress = progress) }
     }
 
     fun updatePresenceTelemetry(online: Boolean, rttMs: Long?, measuredAtMs: Long?) {
@@ -362,20 +463,56 @@ class AppStateCoordinator(
         _state.update { it.copy(incomingLoveBanner = banner) }
     }
 
-    fun setHistoryPoints(points: List<MovementPointEntity>) {
-        _state.update { it.copy(historyPoints = points) }
+    fun setHistoryPoints(
+        points: List<MovementPointEntity>,
+        summary: RomanticDaySummary = RomanticStatsCalculator.calculateSummary(points),
+    ) {
+        _state.update { it.copy(historyPoints = points, historySummary = summary) }
     }
 
     fun setHistoryFilter(filter: HistoryOwnerFilter) {
-        _state.update { it.copy(historyFilter = filter, historyReplayProgress = null) }
+        _state.update {
+            it.copy(
+                historyFilter = filter,
+                historyReplayProgress = null,
+                historyReplayPlaying = false,
+                historyPlaybackSnapshot = null,
+            )
+        }
     }
 
     fun setHistoryWindowHours(hours: Int) {
-        _state.update { it.copy(historyWindowHours = hours, historyReplayProgress = null) }
+        _state.update {
+            it.copy(
+                historyWindowHours = hours,
+                historyReplayProgress = null,
+                historyReplayPlaying = false,
+                historyPlaybackSnapshot = null,
+            )
+        }
     }
 
     fun setHistoryReplayProgress(progress: Float?) {
-        _state.update { it.copy(historyReplayProgress = progress) }
+        _state.update { cur ->
+            cur.copy(
+                historyReplayProgress = progress,
+                historyReplayPlaying = if (progress == null) false else cur.historyReplayPlaying,
+                historyPlaybackSnapshot = if (progress == null) null else cur.historyPlaybackSnapshot,
+            )
+        }
+    }
+
+    fun setHistoryReplayPlayback(playing: Boolean, snapshot: List<MovementPointEntity>? = _state.value.historyPlaybackSnapshot) {
+        _state.update {
+            it.copy(
+                historyReplayPlaying = playing,
+                historyPlaybackSnapshot = if (playing) snapshot else null,
+            )
+        }
+    }
+
+    fun setHistoryReplaySpeed(speed: Float) {
+        _state.update { it.copy(historyReplaySpeed = speed) }
     }
 
     fun setHistoryExpanded(expanded: Boolean) {
@@ -425,16 +562,25 @@ class AppStateCoordinator(
         pulseType: PulseType,
         sendDirect: suspend (PeerMessage.PulsePacket) -> Boolean,
     ) {
+        val supportsV3 = _state.value.partnerSupportsV3
+        val effectiveType = if (pulseType.isV3Only && !supportsV3) {
+            pulseType.toLegacyCompat()
+        } else {
+            pulseType
+        }
         val pkt = PeerMessage.PulsePacket(
             seqId = prefsStore.nextSeqId(),
-            pulseType = pulseType,
+            pulseType = effectiveType,
             timestampUtcMs = System.currentTimeMillis(),
-            protocolCaps = PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC,
+            protocolCaps = PeerMessage.CURRENT_PROTOCOL_CAPS,
         )
-        if (isPeerConnected && sendDirect(pkt)) {
-            val msg = when (pulseType) {
-                PulseType.MISS_YOU -> "Отправлено партнёру: «Скучаю ❤️»"
-                PulseType.WAVE -> "Отправлено партнёру: «Привет 👋»"
+        outboxProvider().enqueuePulse(pkt)
+        val sentNow = isPeerConnected && sendDirect(pkt)
+        if (sentNow) {
+            val downgradedSuffix = if (effectiveType != pulseType) " (совместимый режим)" else ""
+            val msg = when (effectiveType) {
+                PulseType.MISS_YOU -> "Отправлено партнёру: «Скучаю ❤️»$downgradedSuffix"
+                PulseType.WAVE -> "Отправлено партнёру: «Привет 👋»$downgradedSuffix"
                 PulseType.HUG -> "Отправлено партнёру: «Обнимаю 🫂»"
                 PulseType.THINKING_OF_YOU -> "Отправлено партнёру: «Думаю о тебе ✨»"
                 PulseType.GOOD_NIGHT -> "Отправлено партнёру: «Спокойной ночи 🌙»"
@@ -442,7 +588,6 @@ class AppStateCoordinator(
             }
             _state.update { it.copy(pingStatusBanner = msg) }
         } else {
-            outboxProvider().enqueuePulse(pkt)
             _state.update { it.copy(pingStatusBanner = AppStrings.QUEUED_PING_BANNER) }
         }
     }
@@ -494,7 +639,12 @@ class AppStateCoordinator(
     fun updateAppSettings(transform: (AppSettings) -> AppSettings) {
         val next = transform(prefsStore.loadSettings())
         prefsStore.saveSettings(next)
-        _state.update { it.copy(settings = next.toUiModel()) }
+        _state.update { cur ->
+            cur.copy(
+                settings = next.toUiModel(),
+                torTileBlockedBanner = if (!next.tilesOverTor) null else cur.torTileBlockedBanner,
+            )
+        }
     }
 
     fun updateTorTileBlockedBanner(banner: TileFallbackAction.ShowTorBlockedBanner?) {
@@ -512,6 +662,7 @@ class AppStateCoordinator(
     fun updateChannelTelemetry(
         torStatus: TorStatus,
         socksPort: Int?,
+        httpProxyConfig: TorHttpProxyConfig? = null,
         peerConnected: Boolean,
         fingerprint: String?,
         createdAtMs: Long?,
@@ -522,6 +673,7 @@ class AppStateCoordinator(
             it.copy(
                 torStatus = torStatus,
                 torSocksPort = socksPort,
+                torHttpProxyConfig = httpProxyConfig,
                 peerConnected = peerConnected,
                 sessionFingerprint = fingerprint,
                 sessionCreatedAtMs = createdAtMs,

@@ -15,6 +15,10 @@ import androidx.work.WorkerParameters
 import dev.together.p2p.MainActivity
 import dev.together.p2p.R
 import dev.together.p2p.TogetherApp
+import dev.together.p2p.diagnostics.DiagnosticComponent
+import dev.together.p2p.diagnostics.DiagnosticEventId
+import dev.together.p2p.diagnostics.DiagnosticLevel
+import dev.together.p2p.diagnostics.DiagnosticResult
 import dev.together.p2p.location.LocationForegroundService
 
 enum class BootRestoreOutcome {
@@ -32,10 +36,17 @@ object BootRestoreCoordinator {
         permissions: PermissionStatus,
         startForegroundLocationService: () -> Unit,
         postResumeNotification: () -> Unit,
+        sdkInt: Int = 29,
+        fromTaskRemoved: Boolean = false,
     ): BootRestoreOutcome {
         if (!autostartEnabled) return BootRestoreOutcome.SKIPPED_DISABLED
         if (!isPaired || isPaused) return BootRestoreOutcome.SKIPPED_UNPAIRED_OR_PAUSED
         if (!permissions.fineLocation && !permissions.coarseLocation || !permissions.backgroundLocation) {
+            postResumeNotification()
+            return BootRestoreOutcome.POSTED_RESUME_NOTIFICATION
+        }
+        // Android 15+ prohibits starting location FGS directly from BOOT_COMPLETED receivers.
+        if (sdkInt >= 35 && !fromTaskRemoved) {
             postResumeNotification()
             return BootRestoreOutcome.POSTED_RESUME_NOTIFICATION
         }
@@ -55,13 +66,26 @@ class BootRestoreWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        val prefs = TogetherApp.from(applicationContext).container.prefsStore
+        val container = TogetherApp.from(applicationContext).container
+        val prefs = container.prefsStore
+        if (prefs.vaultErrorFlow.value != null) {
+            container.diagnosticLogger.record(
+                level = DiagnosticLevel.ERROR,
+                component = DiagnosticComponent.CRYPTO,
+                eventId = DiagnosticEventId.KEYSTORE_ERROR,
+                operation = "BOOT_RESTORE_VAULT_UNAVAILABLE",
+                result = DiagnosticResult.FAILURE,
+                errorCode = "VAULT_UNAVAILABLE",
+            )
+            return if (runAttemptCount < 3) Result.retry() else Result.failure()
+        }
         val settings = prefs.loadSettings()
         val pair = prefs.loadPairConfig()
         val isPaired = pair != null && pair.sasVerified
         val permissions = PermissionStateChecker.check(applicationContext)
 
-        BootRestoreCoordinator.restoreOnBoot(
+        val fromTaskRemoved = inputData.getBoolean(KEY_TASK_REMOVED, false)
+        val outcome = BootRestoreCoordinator.restoreOnBoot(
             autostartEnabled = settings.autostartEnabled,
             isPaired = isPaired,
             isPaused = settings.isInvisiblePaused,
@@ -72,43 +96,59 @@ class BootRestoreWorker(
                     LocationForegroundService.startIntent(applicationContext),
                 )
             },
-            postResumeNotification = { postResumeNotification(applicationContext) },
+            postResumeNotification = { postResumeNotification(applicationContext, fromTaskRemoved) },
+            sdkInt = Build.VERSION.SDK_INT,
+            fromTaskRemoved = fromTaskRemoved,
+        )
+        container.diagnosticLogger.record(
+            level = DiagnosticLevel.INFO,
+            component = DiagnosticComponent.WORKMANAGER,
+            eventId = DiagnosticEventId.BOOT_RESTORE_EVENT,
+            operation = if (fromTaskRemoved) "TASK_REMOVED_RESTORE" else "BOOT_RESTORE",
+            result = DiagnosticResult.STATE,
+            safeDetail = "outcome=${outcome.name}",
         )
         return Result.success()
     }
 
-    private fun postResumeNotification(context: Context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.createNotificationChannel(
-            NotificationChannel(
-                RESUME_CHANNEL_ID,
-                "Возобновление после перезагрузки",
-                NotificationManager.IMPORTANCE_HIGH,
-            )
-        )
-        val openPending = PendingIntent.getActivity(
-            context,
-            100,
-            Intent(context, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE,
-        )
-        val notif = NotificationCompat.Builder(context, RESUME_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Together P2P")
-            .setContentText("Нажмите, чтобы возобновить передачу геопозиции после перезагрузки")
-            .setAutoCancel(true)
-            .setContentIntent(openPending)
-            .build()
-        nm.notify(RESUME_NOTIFICATION_ID, notif)
-    }
+    companion object {
+        const val KEY_TASK_REMOVED = "task_removed"
+        private const val RESUME_CHANNEL_ID = "together_boot_resume_channel"
+        private const val RESUME_NOTIFICATION_ID = 1002
 
-    private companion object {
-        const val RESUME_CHANNEL_ID = "together_boot_resume_channel"
-        const val RESUME_NOTIFICATION_ID = 1002
+        internal fun postResumeNotification(context: Context, fromTaskRemoved: Boolean) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    RESUME_CHANNEL_ID,
+                    "Возобновление после перезагрузки",
+                    NotificationManager.IMPORTANCE_HIGH,
+                )
+            )
+            val openPending = PendingIntent.getActivity(
+                context,
+                100,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE,
+            )
+            val promptText = if (fromTaskRemoved) {
+                "Нажмите, чтобы возобновить фоновую передачу геопозиции"
+            } else {
+                "Нажмите, чтобы возобновить передачу геопозиции после перезагрузки"
+            }
+            val notif = NotificationCompat.Builder(context, RESUME_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("Together P2P")
+                .setContentText(promptText)
+                .setAutoCancel(true)
+                .setContentIntent(openPending)
+                .build()
+            nm.notify(RESUME_NOTIFICATION_ID, notif)
+        }
     }
 }

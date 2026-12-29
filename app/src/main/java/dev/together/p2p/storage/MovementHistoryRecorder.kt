@@ -16,11 +16,13 @@ class MovementHistoryRecorder(
     private val historyDao: MovementHistoryDao,
     private val syncDao: HistorySyncDao,
     private val checkpointDb: (() -> Unit)? = null,
+    private val vacuumDb: (() -> Unit)? = null,
 ) {
     private val mutex = Mutex()
     private var lastSelfPoint: MovementPointEntity? = null
     private var lastPartnerPoint: MovementPointEntity? = null
     private var nextSelfGapBreak = false
+    private var nextPartnerGapBreak = false
 
     suspend fun recordSelfPoint(
         lat: Double,
@@ -76,7 +78,8 @@ class MovementHistoryRecorder(
     ): Boolean = mutex.withLock {
         if (!enabled) return false
         if (packet.isPaused) {
-            // Do not insert paused anchor coordinates into movement history
+            // Do not insert paused anchor coordinates into movement history, and break partner track upon resume
+            nextPartnerGapBreak = true
             return false
         }
         if (packet.lat !in -90.0..90.0 || packet.lng !in -180.0..180.0 || (packet.lat == 0.0 && packet.lng == 0.0)) {
@@ -94,7 +97,7 @@ class MovementHistoryRecorder(
             bearingDeg = packet.bearing,
             activityState = packet.activityState,
             timestampUtcMs = packet.timestampUtcMs,
-            gapBreakHint = false,
+            gapBreakHint = nextPartnerGapBreak,
         )
         if (!decision.shouldRecord) return false
 
@@ -115,6 +118,7 @@ class MovementHistoryRecorder(
         val insertedId = historyDao.insertIgnore(entity)
         if (insertedId > 0L) {
             lastPartnerPoint = entity.copy(id = insertedId)
+            nextPartnerGapBreak = false
             val syncState = syncDao.getState()
             val contiguousLive = prev != null &&
                 (packet.timestampUtcMs - prev.timestampUtcMs) in 1L..CONTIGUOUS_LIVE_WINDOW_MS &&
@@ -130,12 +134,32 @@ class MovementHistoryRecorder(
     suspend fun buildNextPendingBatch(
         maxPoints: Int = 120,
         minAfterTsMs: Long? = null,
+        afterBatch: PeerMessage.HistoryBatchPacket? = null,
     ): PeerMessage.HistoryBatchPacket? = mutex.withLock {
         val state = syncDao.getState()
-        val afterTs = maxOf(state?.ackedByPartnerUpToTsMs ?: 0L, minAfterTsMs ?: 0L)
-        val pending = historyDao.listPendingSync(
+        val ackedTs = state?.ackedByPartnerUpToTsMs ?: 0L
+        var afterTs = maxOf(ackedTs, minAfterTsMs ?: 0L)
+        var afterSeqId = if (afterBatch == null && minAfterTsMs != null && minAfterTsMs >= ackedTs) {
+            Long.MAX_VALUE
+        } else {
+            Long.MIN_VALUE
+        }
+        if (afterBatch != null) {
+            val prevMax = HistoryBatchCodec.decodeBatch(afterBatch)
+                .maxWithOrNull(compareBy<HistoryPointWire> { it.timestampUtcMs }.thenBy { it.seqId })
+            if (prevMax != null) {
+                if (prevMax.timestampUtcMs > afterTs) {
+                    afterTs = prevMax.timestampUtcMs
+                    afterSeqId = prevMax.seqId
+                } else if (prevMax.timestampUtcMs == afterTs && prevMax.seqId > afterSeqId) {
+                    afterSeqId = prevMax.seqId
+                }
+            }
+        }
+        val pending = historyDao.listPendingSyncFromCursor(
             owner = HistoryOwner.SELF,
             afterTsMs = afterTs,
+            afterSeqId = afterSeqId,
             limit = maxPoints.coerceIn(1, 250),
         )
         if (pending.isEmpty()) return null
@@ -177,7 +201,15 @@ class MovementHistoryRecorder(
     }
 
     suspend fun onPartnerHistoryBatch(batch: PeerMessage.HistoryBatchPacket): PeerMessage.HistoryBatchAck = mutex.withLock {
-        val decoded = HistoryBatchCodec.decodeBatch(batch)
+        val decoded = HistoryBatchCodec.decodeBatch(batch).filter { pt ->
+            pt.lat.isFinite() &&
+                pt.lng.isFinite() &&
+                pt.lat in -90.0..90.0 &&
+                pt.lng in -180.0..180.0 &&
+                !(pt.lat == 0.0 && pt.lng == 0.0) &&
+                pt.accuracyMeters.isFinite() &&
+                pt.accuracyMeters in 0f..100_000f
+        }
         if (decoded.isEmpty()) {
             return PeerMessage.HistoryBatchAck(batchId = batch.batchId, upToTimestampMs = batch.baseTsMs)
         }
@@ -204,6 +236,13 @@ class MovementHistoryRecorder(
             lastPartnerPoint = latest
         }
         val maxTs = decoded.maxOf { it.timestampUtcMs }
+        val successor = historyDao.getSuccessor(HistoryOwner.PARTNER, maxTs)
+        if (successor != null && successor.isGapBreak && (successor.timestampUtcMs - maxTs) in 1 until GAP_BREAK_MS) {
+            historyDao.clearGapBreak(successor.id)
+            if (lastPartnerPoint?.id == successor.id) {
+                lastPartnerPoint = successor.copy(isGapBreak = false)
+            }
+        }
         updatePartnerSyncedWatermark(maxTs)
         return PeerMessage.HistoryBatchAck(batchId = batch.batchId, upToTimestampMs = maxTs)
     }
@@ -226,11 +265,17 @@ class MovementHistoryRecorder(
 
     suspend fun pruneExpired(retentionHours: Int, nowUtcMs: Long = System.currentTimeMillis()) = mutex.withLock {
         val cutoff = nowUtcMs - retentionHours.coerceIn(1, 24 * 30) * 3_600_000L
-        historyDao.deleteOlderThan(cutoff)
+        val deletedRows = historyDao.deleteOlderThan(cutoff)
         val current = syncDao.getState() ?: HistorySyncStateEntity()
         syncDao.upsert(current.copy(lastPrunedAtMs = nowUtcMs))
         lastSelfPoint = historyDao.getLatestForOwner(HistoryOwner.SELF)
         lastPartnerPoint = historyDao.getLatestForOwner(HistoryOwner.PARTNER)
+        if (deletedRows > 0) {
+            checkpointDb?.invoke()
+            if (deletedRows >= 100) {
+                vacuumDb?.invoke()
+            }
+        }
     }
 
     suspend fun wipeAllHistory() = mutex.withLock {
@@ -239,7 +284,9 @@ class MovementHistoryRecorder(
         lastSelfPoint = null
         lastPartnerPoint = null
         nextSelfGapBreak = false
+        nextPartnerGapBreak = false
         checkpointDb?.invoke()
+        vacuumDb?.invoke()
     }
 
     private suspend fun updatePartnerSyncedWatermark(tsMs: Long) {

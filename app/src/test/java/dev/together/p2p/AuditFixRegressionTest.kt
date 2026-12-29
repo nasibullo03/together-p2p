@@ -279,6 +279,7 @@ class AuditFixRegressionTest {
         val sessionA = requireNotNull(sessA)
         val sessionB = requireNotNull(sessB)
         mgr.installTestSessionWithDirection(sockA, sessionA, isOutbound = true)
+        mgr.probePartnerPresenceNow(probeIdOverride = 1L)
 
         val outB = acceptedB.getOutputStream()
         // Send ProfilePacket (wall clock now) followed by delayed queued LocationPacket from 60s earlier!
@@ -347,7 +348,7 @@ class AuditFixRegressionTest {
         val ca = CryptoEngine.generateClientAuthKeyPair()
         val forged = PairingCodec.encode(
             PairBundle(
-                version = 1,
+                version = PairingCodec.CURRENT_VERSION,
                 identityX25519Pub = idA.x25519Public,
                 identityEd25519Pub = idB.ed25519Public, // mismatch with onion!
                 clientAuthX25519Pub = ca.publicKey,

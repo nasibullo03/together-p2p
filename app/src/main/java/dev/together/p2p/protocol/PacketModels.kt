@@ -199,7 +199,7 @@ sealed interface PeerMessage {
         val text: String,
         val updatedAtUtcMs: Long,
         val expiresAtUtcMs: Long,
-        val protocolCaps: Int = CAP_V2_FEATURES or CAP_V3_ROMANTIC,
+        val protocolCaps: Int = CURRENT_PROTOCOL_CAPS,
     ) : PeerMessage
 
     @Serializable
@@ -207,12 +207,19 @@ sealed interface PeerMessage {
         val seqId: Long,
         val places: List<SharedPlacePayload>,
         val syncTimestampUtcMs: Long,
-        val protocolCaps: Int = CAP_V2_FEATURES or CAP_V3_ROMANTIC,
+        val protocolCaps: Int = CAP_V2_FEATURES or CAP_V3_ROMANTIC or CAP_V4_NOISE_REKEY,
+    ) : PeerMessage
+
+    @Serializable
+    data class SessionRekeyPacket(
+        val rekeyEpoch: Long,
     ) : PeerMessage
 
     companion object {
         const val CAP_V2_FEATURES = 1 shl 0
         const val CAP_V3_ROMANTIC = 1 shl 1
+        const val CAP_V4_NOISE_REKEY = 1 shl 2
+        const val CURRENT_PROTOCOL_CAPS = CAP_V2_FEATURES or CAP_V3_ROMANTIC or CAP_V4_NOISE_REKEY
 
         @OptIn(ExperimentalSerializationApi::class)
         private val cbor = Cbor { ignoreUnknownKeys = true }

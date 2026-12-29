@@ -16,23 +16,42 @@ import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicLong
 
 class NoiseSession private constructor(
-    private val sendKey: ByteArray,
-    private val recvKey: ByteArray,
+    private var sendKey: ByteArray,
+    private var recvKey: ByteArray,
+    private val transcriptHash: ByteArray,
+    private val isInitiator: Boolean,
     private val fingerprint: String,
 ) : Closeable {
 
     private val sendCounter = AtomicLong(0L)
     private val recvCounter = AtomicLong(0L)
+    private val sendRekeyEpoch = AtomicLong(0L)
+    private val recvRekeyEpoch = AtomicLong(0L)
     private val encryptLock = Any()
     private val decryptLock = Any()
     @Volatile private var closed = false
 
     fun keyFingerprint(): String = fingerprint
 
+    fun rekeyCount(): Long = sendRekeyEpoch.get() + recvRekeyEpoch.get()
+
+    fun sendMessageCount(): Long = sendCounter.get()
+
     fun encryptMessage(message: PeerMessage): ByteArray = synchronized(encryptLock) {
         check(!closed) { "Session is closed" }
+        val encoded = PeerMessage.encode(message)
+        val padded = FrameCodec.padToBucket(encoded)
+        val encryptedLen = 8 + padded.size + 16
+        if (encryptedLen > FrameCodec.DEFAULT_MAX_FRAME_BYTES) {
+            padded.fill(0)
+            throw IllegalArgumentException("Encrypted frame size $encryptedLen exceeds limit ${FrameCodec.DEFAULT_MAX_FRAME_BYTES}")
+        }
+        val currentSeq = sendCounter.get()
+        if (currentSeq < 0L || currentSeq >= MAX_MESSAGES_PER_KEY_EPOCH) {
+            padded.fill(0)
+            throw SecurityException("Session message counter limit reached; rekey or reconnect required")
+        }
         val seq = sendCounter.getAndIncrement()
-        val padded = FrameCodec.padToBucket(PeerMessage.encode(message))
         val nonce = counterToNonce(seq)
         val ad = counterToAd(seq)
 
@@ -85,12 +104,58 @@ class NoiseSession private constructor(
         return PeerMessage.decode(unpadded)
     }
 
+    /**
+     * Rotates outbound sending symmetric key using HKDF-SHA256 bound to handshake transcript hash.
+     * Caller must encrypt & flush any pre-rekey SessionRekeyPacket BEFORE calling this method, or
+     * invoke [encryptAndRotateSendKey] atomically under [encryptLock].
+     */
+    fun encryptRekeyAndRotateSendKey(): Pair<Long, ByteArray> = synchronized(encryptLock) {
+        check(!closed) { "Session is closed" }
+        val nextEpoch = sendRekeyEpoch.get() + 1L
+        val rekeyFrame = encryptMessage(PeerMessage.SessionRekeyPacket(rekeyEpoch = nextEpoch))
+        val dirLabel = if (isInitiator) "i2r" else "r2i"
+        val nextKey = CryptoEngine.hkdfSha256(
+            ikm = sendKey,
+            salt = transcriptHash,
+            info = "together-noise-rekey-v1|$dirLabel|$nextEpoch".toByteArray(Charsets.US_ASCII),
+            length = 32,
+        )
+        sendRekeyEpoch.set(nextEpoch)
+        sendKey.fill(0)
+        sendKey = nextKey
+        sendCounter.set(0L)
+        nextEpoch to rekeyFrame
+    }
+
+    /**
+     * Rotates inbound receiving key immediately after authenticating [PeerMessage.SessionRekeyPacket].
+     */
+    fun rotateRecvKey(expectedEpoch: Long) = synchronized(decryptLock) {
+        check(!closed) { "Session is closed" }
+        val current = recvRekeyEpoch.get()
+        if (expectedEpoch != current + 1L) {
+            throw SecurityException("Unexpected rekey epoch: got $expectedEpoch expected ${current + 1L}")
+        }
+        val dirLabel = if (isInitiator) "r2i" else "i2r"
+        val nextKey = CryptoEngine.hkdfSha256(
+            ikm = recvKey,
+            salt = transcriptHash,
+            info = "together-noise-rekey-v1|$dirLabel|$expectedEpoch".toByteArray(Charsets.US_ASCII),
+            length = 32,
+        )
+        recvKey.fill(0)
+        recvKey = nextKey
+        recvRekeyEpoch.set(expectedEpoch)
+        recvCounter.set(0L)
+    }
+
     override fun close() {
         synchronized(encryptLock) {
             synchronized(decryptLock) {
                 closed = true
                 sendKey.fill(0)
                 recvKey.fill(0)
+                transcriptHash.fill(0)
             }
         }
     }
@@ -102,7 +167,22 @@ class NoiseSession private constructor(
         ByteBuffer.allocate(8).putLong(seq).array()
 
     companion object {
-        private const val HANDSHAKE_FRAME_LEN = 96
+        const val HANDSHAKE_FRAME_LEN = 96
+        const val MAX_MESSAGES_PER_KEY_EPOCH = Long.MAX_VALUE - 1024L
+
+        private fun computeTranscriptHash(
+            initPub: ByteArray,
+            respPub: ByteArray,
+            msgA: ByteArray,
+            msgB: ByteArray,
+        ): ByteArray = MessageDigest.getInstance("SHA-256").run {
+            update("together-noise-transcript-v1|".toByteArray(Charsets.US_ASCII))
+            update(initPub)
+            update(respPub)
+            update(msgA)
+            update(msgB)
+            digest()
+        }
 
         fun performInitiatorHandshake(
             input: InputStream,
@@ -123,7 +203,7 @@ class NoiseSession private constructor(
             val msgA = ephemeralKey.x25519Public + ephemeralKey.sessionNonce + tagA
             FrameCodec.writeFrame(output, msgA)
 
-            val msgB = FrameCodec.readFrame(input, maxBytes = 1024)
+            val msgB = FrameCodec.readFrame(input, maxBytes = HANDSHAKE_FRAME_LEN)
             if (msgB.size != HANDSHAKE_FRAME_LEN) {
                 throw SecurityException("Unexpected responder handshake length: ${msgB.size}")
             }
@@ -154,9 +234,17 @@ class NoiseSession private constructor(
                 nonceA = ephemeralKey.sessionNonce,
                 nonceB = nonceB,
             )
+            val transcript = computeTranscriptHash(
+                initPub = selfIdentity.x25519Public,
+                respPub = partnerIdentityX25519Pub,
+                msgA = msgA,
+                msgB = msgB,
+            )
             return NoiseSession(
                 sendKey = keys.initToRespKey,
                 recvKey = keys.respToInitKey,
+                transcriptHash = transcript,
+                isInitiator = true,
                 fingerprint = keys.fingerprint,
             )
         }
@@ -169,7 +257,7 @@ class NoiseSession private constructor(
             pairRootSecret: ByteArray,
             ephemeralKey: EphemeralSessionKey,
         ): NoiseSession {
-            val msgA = FrameCodec.readFrame(input, maxBytes = 1024)
+            val msgA = FrameCodec.readFrame(input, maxBytes = HANDSHAKE_FRAME_LEN)
             if (msgA.size != HANDSHAKE_FRAME_LEN) {
                 throw SecurityException("Unexpected initiator handshake length: ${msgA.size}")
             }
@@ -211,9 +299,17 @@ class NoiseSession private constructor(
                 nonceA = nonceA,
                 nonceB = ephemeralKey.sessionNonce,
             )
+            val transcript = computeTranscriptHash(
+                initPub = partnerIdentityX25519Pub,
+                respPub = selfIdentity.x25519Public,
+                msgA = msgA,
+                msgB = msgB,
+            )
             return NoiseSession(
                 sendKey = keys.respToInitKey,
                 recvKey = keys.initToRespKey,
+                transcriptHash = transcript,
+                isInitiator = false,
                 fingerprint = keys.fingerprint,
             )
         }

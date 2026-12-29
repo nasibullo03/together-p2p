@@ -79,7 +79,7 @@ class DisclosureAndPairingUiTest {
         val partnerId = CryptoEngine.generateIdentityKeys()
         val partnerCa = CryptoEngine.generateClientAuthKeyPair()
         val partnerBundle = PairBundle(
-            version = 1,
+            version = PairingCodec.CURRENT_VERSION,
             identityX25519Pub = partnerId.x25519Public,
             identityEd25519Pub = partnerId.ed25519Public,
             clientAuthX25519Pub = partnerCa.publicKey,

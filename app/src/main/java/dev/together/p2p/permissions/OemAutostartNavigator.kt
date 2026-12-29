@@ -3,6 +3,7 @@ package dev.together.p2p.permissions
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -84,7 +85,11 @@ object OemAutostartNavigator {
 
     fun launchBestSettingsScreen(context: Context): Boolean {
         val guide = buildAutostartGuide()
-        for (candidate in guide.candidateIntents + listOf(appDetailsIntent(context.packageName), batterySettingsIntent())) {
+        val verifiedCandidates = guide.candidateIntents.filter { intent ->
+            val pkg = intent.component?.packageName ?: return@filter true
+            isSystemPackage(context, pkg)
+        }
+        for (candidate in verifiedCandidates + listOf(appDetailsIntent(context.packageName), batterySettingsIntent())) {
             val launched = runCatching {
                 context.startActivity(candidate)
                 true
@@ -93,6 +98,12 @@ object OemAutostartNavigator {
         }
         return false
     }
+
+    private fun isSystemPackage(context: Context, pkg: String): Boolean =
+        runCatching {
+            val info = context.packageManager.getApplicationInfo(pkg, 0)
+            (info.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+        }.getOrDefault(false)
 
     private fun componentIntent(pkg: String, cls: String): Intent =
         Intent().setComponent(ComponentName(pkg, cls)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

@@ -92,6 +92,39 @@ object CryptoEngine {
         ).also { shared.fill(0) }
     }
 
+    /**
+     * Binds all public pairing identities (X25519, Ed25519, client-auth X25519, and .onion)
+     * plus pairing nonces into `pairRootSecret` so SAS verification detects MITM swaps of
+     * Tor routing or client-auth keys inside `tg2p://pair` bundles.
+     */
+    fun derivePairRootSecretV2(
+        selfX25519Priv: ByteArray,
+        selfX25519Pub: ByteArray,
+        partnerX25519Pub: ByteArray,
+        selfEd25519Pub: ByteArray,
+        partnerEd25519Pub: ByteArray,
+        selfClientAuthPub: ByteArray,
+        partnerClientAuthPub: ByteArray,
+        selfOnionAddress: String,
+        partnerOnionAddress: String,
+        selfNonce: ByteArray,
+        partnerNonce: ByteArray,
+    ): ByteArray {
+        val shared = x25519Agree(selfX25519Priv, partnerX25519Pub)
+        val selfFirst = compareBytes(selfX25519Pub, partnerX25519Pub) <= 0
+        val selfBlock = selfNonce + selfX25519Pub + selfEd25519Pub + selfClientAuthPub +
+            selfOnionAddress.lowercase().toByteArray(Charsets.US_ASCII)
+        val partnerBlock = partnerNonce + partnerX25519Pub + partnerEd25519Pub + partnerClientAuthPub +
+            partnerOnionAddress.lowercase().toByteArray(Charsets.US_ASCII)
+        val salt = if (selfFirst) selfBlock + partnerBlock else partnerBlock + selfBlock
+        return hkdfSha256(
+            ikm = shared,
+            salt = salt,
+            info = "together-p2p-pair-root-v2".toByteArray(Charsets.UTF_8),
+            length = 32,
+        ).also { shared.fill(0) }
+    }
+
     fun deriveEpochOnionSeed(
         pairRootSecret: ByteArray,
         epochIndex: Long,

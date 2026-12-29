@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.together.p2p.ui.components.UpdateDownloadProgress
 import dev.together.p2p.BuildConfig
 import dev.together.p2p.ui.AppDestination
@@ -18,6 +19,7 @@ import dev.together.p2p.ui.AppStrings
 import dev.together.p2p.ui.AppUiState
 import dev.together.p2p.ui.MainViewModel
 import dev.together.p2p.ui.PairingStep
+import dev.together.p2p.ui.screens.DiagnosticScreen
 import dev.together.p2p.ui.screens.DisclosureScreen
 import dev.together.p2p.ui.screens.MainMapScreen
 import dev.together.p2p.ui.screens.PairingScreen
@@ -34,14 +36,20 @@ fun AppNavHost(
 ) {
     val context = LocalContext.current
     val coordinator = viewModel.coordinator
+    val diagSnapshot by viewModel.diagnosticSnapshot.collectAsStateWithLifecycle()
 
     BackHandler(enabled = state.destination != AppDestination.WELCOME && state.destination != AppDestination.MAIN_MAP) {
         val backTarget = when (state.destination) {
-            AppDestination.DISCLOSURE -> AppDestination.WELCOME
+            AppDestination.DISCLOSURE -> if (state.pairingStep == PairingStep.PAIRED) AppDestination.PERMISSIONS else AppDestination.WELCOME
             AppDestination.PERMISSIONS -> if (state.pairingStep == PairingStep.PAIRED) AppDestination.SETTINGS else AppDestination.DISCLOSURE
-            AppDestination.PROFILE -> if (state.pairingStep == PairingStep.PAIRED) AppDestination.SETTINGS else AppDestination.PERMISSIONS
+            AppDestination.PROFILE -> when {
+                state.pairingStep == PairingStep.PAIRED -> AppDestination.SETTINGS
+                state.settings.appSettings.disclosureAccepted -> AppDestination.PERMISSIONS
+                else -> AppDestination.DISCLOSURE
+            }
             AppDestination.PAIRING -> if (state.pairingStep == PairingStep.PAIRED) AppDestination.SETTINGS else AppDestination.PROFILE
             AppDestination.SETTINGS -> AppDestination.MAIN_MAP
+            AppDestination.DIAGNOSTIC -> AppDestination.SETTINGS
             else -> null
         }
         if (backTarget != null) {
@@ -90,27 +98,29 @@ fun AppNavHost(
             mutableStateOf(false)
         }
         when (val up = state.updateState) {
-            is UpdateState.Available -> AlertDialog(
-                onDismissRequest = { viewModel.dismissUpdatePrompt() },
-                title = { Text("Доступно обновление ${up.release.tagName}") },
-                text = {
-                    Text(
-                        up.release.notes.take(400).ifBlank {
-                            "Вышел новый релиз Together P2P на GitHub. Подпись и хэш APK будут проверены перед установкой."
+            is UpdateState.Available -> if (state.destination != AppDestination.SETTINGS) {
+                AlertDialog(
+                    onDismissRequest = { viewModel.dismissUpdatePrompt() },
+                    title = { Text("Доступно обновление ${up.release.tagName}") },
+                    text = {
+                        Text(
+                            up.release.notes.take(400).ifBlank {
+                                "Вышел новый релиз Together P2P на GitHub. Подпись и хэш APK будут проверены перед установкой."
+                            }
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { viewModel.downloadUpdate(up.release) }) {
+                            Text("Обновить")
                         }
-                    )
-                },
-                confirmButton = {
-                    TextButton(onClick = { viewModel.downloadUpdate(up.release) }) {
-                        Text("Обновить")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { viewModel.dismissUpdatePrompt() }) {
-                        Text("Позже")
-                    }
-                },
-            )
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { viewModel.dismissUpdatePrompt() }) {
+                            Text("Позже")
+                        }
+                    },
+                )
+            }
             is UpdateState.Downloading -> if (state.destination != AppDestination.SETTINGS && !downloadDialogMinimized) {
                 AlertDialog(
                     onDismissRequest = { downloadDialogMinimized = true },
@@ -128,43 +138,43 @@ fun AppNavHost(
                     },
                 )
             }
-            is UpdateState.ReadyToInstall -> AlertDialog(
-                onDismissRequest = { viewModel.dismissUpdatePrompt() },
-                title = { Text("Обновление ${up.release.tagName} готово") },
-                text = {
-                    val verifyMsg = if (up.release.checksumAssetUrl != null) {
-                        "Цифровая подпись и SHA-256 проверены. Установить обновление сейчас?"
-                    } else {
-                        "Цифровая подпись APK проверена. Установить обновление сейчас?"
-                    }
-                    Text(verifyMsg)
-                },
-                confirmButton = {
-                    TextButton(onClick = { viewModel.installReadyUpdate(context) }) {
-                        Text("Установить")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { viewModel.dismissUpdatePrompt() }) {
-                        Text("Позже")
-                    }
-                },
-            )
-            is UpdateState.NeedsInstallPermission -> AlertDialog(
-                onDismissRequest = { viewModel.dismissUpdatePrompt() },
-                title = { Text("Разрешение на установку") },
-                text = { Text("Чтобы Together P2P мог устанавливать обновления с GitHub, разрешите установку из этого источника в настройках Android.") },
-                confirmButton = {
-                    TextButton(onClick = { viewModel.openInstallPermissionSettings(context) }) {
-                        Text("Открыть настройки")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { viewModel.dismissUpdatePrompt() }) {
-                        Text("Позже")
-                    }
-                },
-            )
+            is UpdateState.ReadyToInstall -> if (state.destination != AppDestination.SETTINGS) {
+                AlertDialog(
+                    onDismissRequest = { viewModel.dismissUpdatePrompt() },
+                    title = { Text("Обновление ${up.release.tagName} готово") },
+                    text = {
+                        val verifyMsg = "Цифровая подпись и SHA-256 проверены. Установить обновление сейчас?"
+                        Text(verifyMsg)
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { viewModel.installReadyUpdate(context) }) {
+                            Text("Установить")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { viewModel.dismissUpdatePrompt() }) {
+                            Text("Позже")
+                        }
+                    },
+                )
+            }
+            is UpdateState.NeedsInstallPermission -> if (state.destination != AppDestination.SETTINGS) {
+                AlertDialog(
+                    onDismissRequest = { viewModel.dismissUpdatePrompt() },
+                    title = { Text("Разрешение на установку") },
+                    text = { Text("Чтобы Together P2P мог устанавливать обновления с GitHub, разрешите установку из этого источника в настройках Android.") },
+                    confirmButton = {
+                        TextButton(onClick = { viewModel.openInstallPermissionSettings(context) }) {
+                            Text("Открыть настройки")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { viewModel.dismissUpdatePrompt() }) {
+                            Text("Позже")
+                        }
+                    },
+                )
+            }
             else -> Unit
         }
     }
@@ -191,6 +201,7 @@ fun AppNavHost(
                     viewModel.updateSettingsAndApply { it.copy(autostartEnabled = true) }
                     viewModel.openOemBatteryAndAutostart(context)
                 },
+                oemAutostartReviewed = state.settings.appSettings.oemAutostartReviewed,
                 onContinue = {
                     if (state.pairingStep == PairingStep.PAIRED) {
                         coordinator.navigate(AppDestination.MAIN_MAP)
@@ -208,6 +219,10 @@ fun AppNavHost(
                 onBack = { coordinator.navigate(AppDestination.SETTINGS) },
                 onPickAvatar = { uri -> viewModel.handleAvatarPicked(uri) },
                 onRemoveAvatar = { viewModel.removeSelfAvatar() },
+                onClearStatusBanner = { viewModel.clearProfileStatusBanner() },
+                statusMessage = state.profileStatusMessage,
+                statusIsError = state.profileStatusIsError,
+                isProcessingAvatar = state.avatarProcessing,
                 onSaveAndContinue = { name ->
                     viewModel.saveDisplayNameAndSync(name)
                     val target = if (state.pairingStep == PairingStep.PAIRED) {
@@ -228,6 +243,7 @@ fun AppNavHost(
                 onFinalizeMutualExchange = { coordinator.finalizeMutualExchange() },
                 onConfirmSasMatch = { viewModel.confirmSasMatchAndStart() },
                 onResetPairing = { viewModel.resetPairingAndRestartTor() },
+                onScheduleClipboardClear = { uri -> viewModel.schedulePairingClipboardClear(uri) },
             )
 
             AppDestination.MAIN_MAP -> MainMapScreen(
@@ -244,18 +260,29 @@ fun AppNavHost(
                 onProbePresence = { viewModel.probePartnerPresenceNow() },
                 onDismissPingBanner = { coordinator.clearPingBanner() },
                 onDismissLoveBanner = { viewModel.dismissLoveBanner() },
-                onSelectTrackingMode = { mode -> viewModel.setTrackingMode(mode) },
+                onSelectTrackingMode = { mode, pauseDurMs -> viewModel.setTrackingMode(mode, pauseDurMs) },
                 onSelectHistoryFilter = { f -> viewModel.setHistoryFilter(f) },
                 onSelectHistoryWindowHours = { hrs -> viewModel.setHistoryWindowHours(hrs) },
                 onChangeHistoryReplay = { prog -> viewModel.setHistoryReplayProgress(prog) },
-                onToggleHistoryExpanded = { viewModel.setHistoryExpanded(!state.historyExpanded) },
+                onToggleHistoryReplayPlay = { viewModel.toggleHistoryReplayPlayback() },
+                onCycleHistoryReplaySpeed = { viewModel.cycleHistoryReplaySpeed() },
                 onWipeHistory = { viewModel.wipeHistoryNow() },
                 onOpenSettings = { coordinator.navigate(AppDestination.SETTINGS) },
+                onOpenHistoryRetentionSettings = { coordinator.openSettingsHistoryRetention() },
+                onUpdateHistoryRetentionHours = { hrs ->
+                    viewModel.updateSettingsAndApply { it.copy(historyRetentionHours = hrs) }
+                },
                 onOpenPairing = { coordinator.navigate(AppDestination.PAIRING) },
+                onEnableHistoryRecording = {
+                    viewModel.updateSettingsAndApply { it.copy(movementHistoryEnabled = true) }
+                },
                 onUpdateSelfMoodNote = { emoji, text, ttlHours -> viewModel.updateSelfMoodNote(emoji, text, ttlHours) },
                 onClearSelfMoodNote = { viewModel.clearSelfMoodNote() },
                 onSaveSharedPlace = { name, emoji, lat, lng, radius ->
                     viewModel.saveSharedPlace(name, emoji, lat, lng, radius)
+                },
+                onUpdateSharedPlace = { placeId, name, emoji, radius ->
+                    viewModel.updateSharedPlace(placeId, name, emoji, radius)
                 },
                 onDeleteSharedPlace = { placeId -> viewModel.deleteSharedPlace(placeId) },
             )
@@ -273,6 +300,23 @@ fun AppNavHost(
                 onOpenInstallSettings = { viewModel.openInstallPermissionSettings(context) },
                 onWipeHistory = { viewModel.wipeHistoryNow() },
                 onWipeAllData = { viewModel.wipeAllData() },
+                onRotateTorExit = { viewModel.rotateTorExitForMaps() },
+                onPrefetchOfflineMap = { viewModel.prefetchOfflineCityMap(radiusKm = 3.0) },
+                onCancelOfflinePrefetch = { viewModel.cancelOfflinePrefetch() },
+                onPrepareDiagnosticPreview = { cb -> viewModel.prepareDiagnosticExportPreview(cb) },
+                onShareDiagnosticLogs = { cb -> viewModel.exportDiagnosticReport(context, cb) },
+                onSaveDiagnosticLogs = { uri, cb -> viewModel.saveDiagnosticZipToUri(uri, cb) },
+                onConsumeHistoryRetentionFocus = { coordinator.consumeOpenHistoryRetentionPicker() },
+            )
+
+            AppDestination.DIAGNOSTIC -> DiagnosticScreen(
+                snapshot = diagSnapshot,
+                onBack = { coordinator.navigate(AppDestination.SETTINGS) },
+                onToggleLogging = { enabled -> viewModel.setDiagnosticModeEnabled(enabled) },
+                onPrepareExportPreview = { cb -> viewModel.prepareDiagnosticExportPreview(cb) },
+                onConfirmExportZip = { cb -> viewModel.exportDiagnosticReport(context, cb) },
+                onSaveZipToUri = { uri, cb -> viewModel.saveDiagnosticZipToUri(uri, cb) },
+                onClearLogs = { viewModel.clearDiagnosticLogs() },
             )
         }
     }

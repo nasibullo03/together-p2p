@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Together P2P</string>
+    <string name="widget_label">Together — Рядом</string>
+    <string name="widget_avatar_desc">Партнёр</string>
+    <string name="widget_default_title">Для двоих</string>
+    <string name="widget_default_subtitle">Откройте приложение</string>
+    <string name="widget_heart_symbol">❤️</string>
 </resources>

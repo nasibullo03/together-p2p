@@ -4,6 +4,12 @@ import android.app.Application
 import android.content.Context
 import dev.together.p2p.crypto.KeyStoreWrapper
 import dev.together.p2p.crypto.MasterCipher
+import dev.together.p2p.diagnostics.DiagnosticComponent
+import dev.together.p2p.diagnostics.DiagnosticEventId
+import dev.together.p2p.diagnostics.DiagnosticLevel
+import dev.together.p2p.diagnostics.DiagnosticLogger
+import dev.together.p2p.diagnostics.DiagnosticReportExporter
+import dev.together.p2p.diagnostics.DiagnosticResult
 import dev.together.p2p.location.SharedPlaceMonitor
 import dev.together.p2p.protocol.PeerMessage
 import dev.together.p2p.protocol.PulseType
@@ -18,7 +24,8 @@ import dev.together.p2p.storage.SharedPlaceEntity
 import dev.together.p2p.tor.PeerChannelManager
 import dev.together.p2p.tor.TorStatus
 import dev.together.p2p.tor.TorTransportManager
-import dev.together.p2p.updater.GitHubSelfUpdater
+import dev.together.p2p.updater.AppUpdater
+import dev.together.p2p.updater.AppUpdaterFactory
 import dev.together.p2p.widget.TogetherWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,15 +40,28 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 
+enum class QuickPulseOutcome {
+    SENT_NOW,
+    QUEUED_OFFLINE,
+    QUEUED_PAUSED,
+    NOT_PAIRED,
+}
+
+data class PulseLogEntry(
+    val pulseType: PulseType,
+    val fromPartner: Boolean,
+    val timestampUtcMs: Long,
+)
+
 class AppContainer internal constructor(
     private val application: Application,
     masterCipher: MasterCipher = KeyStoreWrapper(),
-    private val dbFactory: (Context, ByteArray) -> AppDatabase = { ctx, pass ->
-        AppDatabase.createEncrypted(ctx, pass)
-    },
+    private val dbFactory: ((Context, ByteArray) -> AppDatabase)? = null,
 ) {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    val prefsStore = SecurePrefsStore(application, masterCipher)
+    val diagnosticLogger = DiagnosticLogger(application, appScope, initialEnabled = false)
+    val diagnosticExporter = DiagnosticReportExporter(application, diagnosticLogger)
+    val prefsStore = SecurePrefsStore(application, masterCipher, diagnosticLogger = diagnosticLogger)
 
     private val dbLock = Any()
     @Volatile private var _database: AppDatabase? = null
@@ -51,14 +71,16 @@ class AppContainer internal constructor(
         get() {
             var initialized = false
             val db = synchronized(dbLock) {
+                check(!isWiping) { "Database unavailable during wipe" }
                 val existing = _database
                 if (existing != null) {
                     existing
                 } else {
                     initialized = true
-                    dbFactory(application, prefsStore.getOrCreateDbPassphrase()).also {
-                        _database = it
-                    }
+                    val pass = prefsStore.getOrCreateDbPassphrase()
+                    val created = dbFactory?.invoke(application, pass)
+                        ?: AppDatabase.createEncrypted(application, pass, diagnosticLogger)
+                    created.also { _database = it }
                 }
             }
             if (initialized) {
@@ -71,7 +93,14 @@ class AppContainer internal constructor(
         dbGeneration.value = dbGeneration.value + 1
     }
 
-    fun outboxRepository(): OutboxRepository = OutboxRepository(database.outboxDao())
+    fun outboxRepository(): OutboxRepository = OutboxRepository(
+        outboxDao = database.outboxDao(),
+        checkpointDb = {
+            runCatching {
+                _database?.openHelper?.writableDatabase?.query("PRAGMA wal_checkpoint(TRUNCATE)")?.close()
+            }
+        },
+    )
 
     fun partnerDao(): PartnerDao = database.partnerDao()
 
@@ -79,7 +108,7 @@ class AppContainer internal constructor(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     fun observePartnerState(): Flow<PartnerStateEntity?> = dbGeneration.flatMapLatest {
-        if (prefsStore.loadPairConfig() == null && _database == null) {
+        if (isWiping || (prefsStore.loadPairConfig() == null && _database == null)) {
             flowOf(null)
         } else {
             database.partnerDao().observePartnerState()
@@ -88,17 +117,24 @@ class AppContainer internal constructor(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     fun observeSharedPlaces(): Flow<List<SharedPlaceEntity>> = dbGeneration.flatMapLatest {
-        if (prefsStore.loadPairConfig() == null && _database == null) {
+        if (isWiping || (prefsStore.loadPairConfig() == null && _database == null)) {
             flowOf(emptyList())
         } else {
             database.sharedPlaceDao().observeActive()
         }
     }
 
-    val torManager = TorTransportManager(application, appScope)
-    val updater: GitHubSelfUpdater by lazy { GitHubSelfUpdater(application) }
+    val torManager = TorTransportManager(application, appScope, diagnosticLogger = diagnosticLogger)
+    val updater: AppUpdater by lazy {
+        AppUpdaterFactory.create(
+            context = application,
+            torProxyProvider = { torManager.httpProxyConfig.value },
+            useTorProvider = { prefsStore.loadSettings().updatesOverTor },
+            diagnosticLogger = diagnosticLogger,
+        )
+    }
     val wakeScheduler = dev.together.p2p.tor.WakeScheduler(application)
-    val locationEngine = dev.together.p2p.location.SharedLocationEngine(application)
+    val locationEngine = dev.together.p2p.location.SharedLocationEngine(application, diagnosticLogger = diagnosticLogger)
     val pulseNotifications = dev.together.p2p.location.PulseNotificationHelper(application)
 
     val peerChannelManager = PeerChannelManager(
@@ -108,11 +144,24 @@ class AppContainer internal constructor(
         outboxProvider = { outboxRepository() },
         partnerDaoProvider = { partnerDao() },
         torManager = torManager,
+        diagnosticLogger = diagnosticLogger,
     )
 
     private val historySyncMutex = kotlinx.coroutines.sync.Mutex()
+    private val wipeMutex = kotlinx.coroutines.sync.Mutex()
+    @Volatile var isWiping: Boolean = false
+        private set
+    @Volatile var isUiInForeground: Boolean = false
     private val _incomingPulses = kotlinx.coroutines.flow.MutableSharedFlow<dev.together.p2p.protocol.PeerMessage.PulsePacket>(extraBufferCapacity = 16)
     val incomingPulses: kotlinx.coroutines.flow.SharedFlow<dev.together.p2p.protocol.PeerMessage.PulsePacket> = _incomingPulses
+    private val _recentPulses = MutableStateFlow<List<PulseLogEntry>>(emptyList())
+    val recentPulses: kotlinx.coroutines.flow.StateFlow<List<PulseLogEntry>> = _recentPulses
+
+    fun recordPulseEvent(pulseType: PulseType, fromPartner: Boolean, timestampUtcMs: Long = System.currentTimeMillis()) {
+        if (pulseType == PulseType.PING_NOW) return
+        val entry = PulseLogEntry(pulseType = pulseType, fromPartner = fromPartner, timestampUtcMs = timestampUtcMs)
+        _recentPulses.value = (listOf(entry) + _recentPulses.value).take(25)
+    }
 
     @Volatile
     private var cachedHistoryRecorder: dev.together.p2p.storage.MovementHistoryRecorder? = null
@@ -121,8 +170,44 @@ class AppContainer internal constructor(
     private var cachedRecorderDb: AppDatabase? = null
 
     init {
+        val initialSettings = prefsStore.loadSettings()
+        diagnosticLogger.systemStateSupplier = { buildSafeSystemStateLines() }
+        diagnosticLogger.setLoggingEnabled(initialSettings.diagnosticModeEnabled)
+        diagnosticLogger.installUncaughtExceptionHandler()
+        diagnosticLogger.updateStates(
+            appState = "INITIALIZED",
+            torState = torManager.status.value.name,
+            keystoreVaultState = if (prefsStore.vaultErrorFlow.value == null) "KEYSTORE_OK" else "KEYSTORE_ERROR",
+        )
+        diagnosticLogger.record(
+            level = DiagnosticLevel.INFO,
+            component = DiagnosticComponent.APP,
+            eventId = DiagnosticEventId.APP_STARTED,
+            operation = "APP_CONTAINER_INIT",
+            result = DiagnosticResult.SUCCESS,
+            safeDetail = "version=${BuildConfig.VERSION_NAME}",
+        )
         wirePeerChannelCallbacks()
         observeWidgetUpdates()
+        observePartnerLowBattery()
+    }
+
+    private fun observePartnerLowBattery() {
+        appScope.launch(Dispatchers.IO) {
+            runCatching {
+                observePartnerState().collect { p ->
+                    if (!isWiping && p != null) {
+                        pulseNotifications.checkAndNotifyLowBattery(
+                            batteryPct = p.batteryPct,
+                            isCharging = p.isCharging,
+                            isPaused = p.isPaused,
+                            partnerDisplayName = p.displayName,
+                            settings = prefsStore.loadSettings(),
+                        )
+                    }
+                }
+            }
+        }
     }
 
     @OptIn(kotlinx.coroutines.FlowPreview::class)
@@ -137,46 +222,61 @@ class AppContainer internal constructor(
                 ) { _, _, _, _ -> Unit }
                     .debounce(250L)
                     .collect {
-                        TogetherWidgetProvider.refreshAll(application)
+                        if (!isWiping) {
+                            TogetherWidgetProvider.refreshAll(application)
+                        }
                     }
             }
         }
     }
 
-    suspend fun sendQuickLovePulseFromBackground(pulseType: PulseType): Boolean {
-        val pair = prefsStore.loadPairConfig() ?: return false
-        if (!pair.sasVerified) return false
+    suspend fun sendQuickLovePulseFromBackground(pulseType: PulseType): QuickPulseOutcome {
+        val pair = prefsStore.loadPairConfig() ?: return QuickPulseOutcome.NOT_PAIRED
+        if (!pair.sasVerified) return QuickPulseOutcome.NOT_PAIRED
         val settings = prefsStore.loadSettings()
         val pkt = PeerMessage.PulsePacket(
             seqId = prefsStore.nextSeqId(),
             pulseType = pulseType,
             timestampUtcMs = System.currentTimeMillis(),
-            protocolCaps = PeerMessage.CAP_V2_FEATURES or PeerMessage.CAP_V3_ROMANTIC,
+            protocolCaps = PeerMessage.CURRENT_PROTOCOL_CAPS,
         )
         if (settings.isInvisiblePaused) {
             outboxRepository().enqueuePulse(pkt)
-            return false
+            recordPulseEvent(pulseType, fromPartner = false, timestampUtcMs = pkt.timestampUtcMs)
+            return QuickPulseOutcome.QUEUED_PAUSED
         }
         peerChannelManager.startIfPaired()
         peerChannelManager.forceDialNow()
-        return peerChannelManager.sendOrQueue(pkt)
+        recordPulseEvent(pulseType, fromPartner = false, timestampUtcMs = pkt.timestampUtcMs)
+        return if (peerChannelManager.sendOrQueue(pkt)) {
+            QuickPulseOutcome.SENT_NOW
+        } else {
+            QuickPulseOutcome.QUEUED_OFFLINE
+        }
     }
 
     suspend fun syncSelfMoodNoteNow() {
-        if (prefsStore.loadPairConfig()?.sasVerified != true) return
+        if (isWiping || prefsStore.loadPairConfig()?.sasVerified != true) return
         val s = prefsStore.loadSettings()
         val pkt = PeerMessage.MoodNotePacket(
             seqId = prefsStore.nextSeqId(),
             emoji = s.selfMoodEmoji.take(8),
             text = s.selfMoodText.take(64),
-            updatedAtUtcMs = s.selfMoodUpdatedAtUtcMs.coerceAtLeast(System.currentTimeMillis()),
+            updatedAtUtcMs = s.selfMoodUpdatedAtUtcMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
             expiresAtUtcMs = s.selfMoodExpiresAtUtcMs,
         )
         peerChannelManager.sendOrQueue(pkt)
     }
 
     suspend fun syncSharedPlacesNow() {
-        if (prefsStore.loadPairConfig()?.sasVerified != true) return
+        if (isWiping || prefsStore.loadPairConfig()?.sasVerified != true) return
+        val cutoff = System.currentTimeMillis() - 30L * 24L * 3_600_000L
+        val prunedCount = runCatching { sharedPlaceDao().pruneOldTombstones(cutoff) }.getOrDefault(0)
+        if (prunedCount > 0) {
+            runCatching {
+                _database?.openHelper?.writableDatabase?.query("PRAGMA wal_checkpoint(TRUNCATE)")?.close()
+            }
+        }
         val all = runCatching { sharedPlaceDao().listAllOnce() }.getOrElse { emptyList() }
         val pkt = PeerMessage.SharedPlaceSyncPacket(
             seqId = prefsStore.nextSeqId(),
@@ -209,6 +309,11 @@ class AppContainer internal constructor(
                     db.openHelper.writableDatabase.query("PRAGMA wal_checkpoint(TRUNCATE)").close()
                 }
             },
+            vacuumDb = {
+                runCatching {
+                    db.openHelper.writableDatabase.execSQL("VACUUM")
+                }
+            },
         )
         cachedHistoryRecorder = created
         cachedRecorderDb = db
@@ -224,6 +329,7 @@ class AppContainer internal constructor(
             return@flatMapLatest flowOf(emptyList())
         }
         val fromTs = System.currentTimeMillis() - windowHours.coerceIn(1, 24 * 30) * 3_600_000L
+        if (isWiping) return@flatMapLatest flowOf(emptyList())
         val dao = database.movementHistoryDao()
         if (ownerFilter.isNullOrBlank()) {
             dao.observeRange(fromTsMs = fromTs, toTsMs = Long.MAX_VALUE)
@@ -232,12 +338,88 @@ class AppContainer internal constructor(
         }
     }
 
+    fun resumeFromTimedPauseIfDue(nowUtcMs: Long = System.currentTimeMillis()): Boolean {
+        val settings = prefsStore.loadSettings()
+        if (!settings.isInvisiblePaused || settings.invisibleUntilUtcMs <= 0L) return false
+        if (nowUtcMs < settings.invisibleUntilUtcMs) return false
+        val resumed = settings.copy(isInvisiblePaused = false, invisibleUntilUtcMs = 0L)
+        if (runCatching { prefsStore.saveSettings(resumed) }.isFailure) {
+            return false
+        }
+        wakeScheduler.cancelAutoResumePause()
+        val pair = prefsStore.loadPairConfig()
+        if (pair != null && pair.sasVerified) {
+            val perms = dev.together.p2p.permissions.PermissionStateChecker.check(application)
+            var startedOrForeground = isUiInForeground
+            if (perms.fineLocation || perms.coarseLocation) {
+                if (isUiInForeground || perms.backgroundLocation) {
+                    val started = runCatching {
+                        androidx.core.content.ContextCompat.startForegroundService(
+                            application,
+                            dev.together.p2p.location.LocationForegroundService.startIntent(application),
+                        )
+                    }
+                    if (started.isSuccess) {
+                        startedOrForeground = true
+                    } else {
+                        val err = started.exceptionOrNull()!!
+                        diagnosticLogger.record(
+                            level = DiagnosticLevel.WARN,
+                            component = DiagnosticComponent.LOCATION,
+                            eventId = DiagnosticEventId.FOREGROUND_SERVICE_ERROR,
+                            operation = "AUTO_RESUME_TIMED_PAUSE",
+                            result = DiagnosticResult.FAILURE,
+                            errorCode = dev.together.p2p.diagnostics.DiagnosticPrivacyFilter.sanitizeToken(err.javaClass.simpleName),
+                            safeDetail = dev.together.p2p.diagnostics.DiagnosticPrivacyFilter.sanitizeText(err.message.orEmpty()),
+                        )
+                        pulseNotifications.notifyTimedPauseExpired(resumed)
+                    }
+                } else {
+                    diagnosticLogger.record(
+                        level = DiagnosticLevel.INFO,
+                        component = DiagnosticComponent.LOCATION,
+                        eventId = DiagnosticEventId.FOREGROUND_SERVICE_ERROR,
+                        operation = "AUTO_RESUME_NEEDS_FOREGROUND",
+                        result = DiagnosticResult.SKIPPED,
+                        safeDetail = "background_location_not_granted",
+                    )
+                    pulseNotifications.notifyTimedPauseExpired(resumed)
+                }
+            }
+            if (startedOrForeground) {
+                peerChannelManager.startIfPaired()
+            }
+            wakeScheduler.scheduleKeepalive()
+        }
+        return true
+    }
+
     suspend fun onDozeKeepaliveTick() {
+        resumeFromTimedPauseIfDue()
         val settings = prefsStore.loadSettings()
         val pair = prefsStore.loadPairConfig()
         if (settings.isInvisiblePaused || pair == null || !pair.sasVerified) {
-            wakeScheduler.cancel()
+            if (settings.isInvisiblePaused && settings.invisibleUntilUtcMs > 0L) {
+                wakeScheduler.scheduleAutoResumePause(settings.invisibleUntilUtcMs)
+            } else {
+                wakeScheduler.cancelAll()
+            }
             return
+        }
+        val perms = dev.together.p2p.permissions.PermissionStateChecker.check(application)
+        if (!isUiInForeground && !perms.backgroundLocation) {
+            wakeScheduler.scheduleKeepalive()
+            return
+        }
+        if ((perms.fineLocation || perms.coarseLocation) &&
+            !dev.together.p2p.location.LocationForegroundService.isRunning.get()
+        ) {
+            runCatching {
+                androidx.core.content.ContextCompat.startForegroundService(
+                    application,
+                    dev.together.p2p.location.LocationForegroundService.startIntent(application),
+                )
+            }
         }
         peerChannelManager.startIfPaired()
         torManager.forceWakeActiveSignal()
@@ -256,12 +438,12 @@ class AppContainer internal constructor(
             val cursor = recorder.buildCursorForPartner(settings.historyRetentionHours)
             peerChannelManager.sendDirectControlPacket(cursor)
             var sentBatches = 0
-            var afterTsCursor: Long? = null
+            var lastBatch: PeerMessage.HistoryBatchPacket? = null
             while (sentBatches < 20) {
-                val batch = recorder.buildNextPendingBatch(maxPoints = 120, minAfterTsMs = afterTsCursor) ?: break
+                val batch = recorder.buildNextPendingBatch(maxPoints = 120, afterBatch = lastBatch) ?: break
                 val ok = peerChannelManager.sendDirectControlPacket(batch)
                 if (!ok) break
-                afterTsCursor = batch.batchId
+                lastBatch = batch
                 sentBatches++
                 kotlinx.coroutines.delay(150L)
             }
@@ -285,11 +467,22 @@ class AppContainer internal constructor(
                 places = places,
                 previousPlaceId = prev?.currentPlaceId,
             )
-            if (res.newlyArrivedPlace != null && prefsStore.loadSettings().placeArrivalNotificationsEnabled) {
+            val settingsNow = prefsStore.loadSettings()
+            if (res.newlyArrivedPlace != null && settingsNow.placeArrivalNotificationsEnabled) {
                 pulseNotifications.notifyPartnerArrivedAtPlace(
                     placeName = res.newlyArrivedPlace.name,
                     placeEmoji = res.newlyArrivedPlace.emoji,
                     partnerDisplayName = prev?.displayName,
+                    appLockEnabled = settingsNow.appLockEnabled,
+                    settings = settingsNow,
+                )
+            }
+            if (res.departedPlace != null && settingsNow.placeDepartureNotificationsEnabled) {
+                pulseNotifications.notifyPartnerDepartedPlace(
+                    placeName = res.departedPlace.name,
+                    placeEmoji = res.departedPlace.emoji,
+                    partnerDisplayName = prev?.displayName,
+                    settings = settingsNow,
                 )
             }
             PeerChannelManager.PartnerPlaceAssignment(
@@ -299,8 +492,14 @@ class AppContainer internal constructor(
             )
         }
         peerChannelManager.onMoodNoteReceived = { note ->
-            val prev = partnerDao().getPartnerState()
-            if (prev == null || note.updatedAtUtcMs >= prev.moodUpdatedAtUtcMs) {
+            val now = System.currentTimeMillis()
+            val safeUpdated = minOf(note.updatedAtUtcMs, now + 5 * 60_000L)
+            val safeEmoji = sanitizeUserText(note.emoji, maxLen = 8)
+            val safeText = sanitizeUserText(note.text, maxLen = 64)
+            var updatedAny = false
+            partnerDao().updateSafely { prev ->
+                if (prev != null && safeUpdated < prev.moodUpdatedAtUtcMs) return@updateSafely null
+                updatedAny = true
                 val base = prev ?: PartnerStateEntity(
                     displayName = "Партнёр",
                     lat = null,
@@ -309,43 +508,59 @@ class AppContainer internal constructor(
                     batteryPct = null,
                     isCharging = false,
                     isPaused = false,
-                    lastSeenUtcMs = System.currentTimeMillis(),
+                    lastSeenUtcMs = now,
                     avatarSha256 = null,
                     avatarPath = null,
                 )
-                partnerDao().upsert(
-                    base.copy(
-                        moodEmoji = note.emoji.take(8).ifBlank { null },
-                        moodText = note.text.take(64).ifBlank { null },
-                        moodUpdatedAtUtcMs = note.updatedAtUtcMs,
-                        moodExpiresAtUtcMs = note.expiresAtUtcMs,
-                    )
+                base.copy(
+                    moodEmoji = safeEmoji.ifBlank { null },
+                    moodText = safeText.ifBlank { null },
+                    moodUpdatedAtUtcMs = safeUpdated,
+                    moodExpiresAtUtcMs = note.expiresAtUtcMs,
                 )
+            }
+            if (updatedAny) {
                 TogetherWidgetProvider.refreshAll(application)
             }
         }
         peerChannelManager.onSharedPlaceSyncReceived = { sync ->
             val existingById = sharedPlaceDao().listAllOnce().associateBy { it.placeId }
-            val merged = sync.places.mapNotNull { incoming ->
-                val cur = existingById[incoming.placeId]
-                if (cur == null || incoming.updatedAtUtcMs > cur.updatedAtUtcMs) {
-                    SharedPlaceEntity(
-                        placeId = incoming.placeId.take(64),
-                        name = incoming.name.trim().take(32).ifBlank { "Место" },
-                        emoji = incoming.emoji.trim().take(8).ifBlank { "📍" },
-                        lat = incoming.lat,
-                        lng = incoming.lng,
-                        radiusMeters = incoming.radiusMeters.coerceIn(50f, 500f),
-                        updatedAtUtcMs = incoming.updatedAtUtcMs,
-                        isDeleted = incoming.isDeleted,
-                    )
-                } else null
-            }
+            val merged = sync.places
+                .asSequence()
+                .take(MAX_SYNCED_PLACES)
+                .filter {
+                    it.lat.isFinite() &&
+                        it.lng.isFinite() &&
+                        it.lat in -90.0..90.0 &&
+                        it.lng in -180.0..180.0 &&
+                        it.radiusMeters.isFinite()
+                }
+                .mapNotNull { incoming ->
+                    val safeId = sanitizeUserText(incoming.placeId, maxLen = 64)
+                    if (safeId.isBlank()) return@mapNotNull null
+                    val now = System.currentTimeMillis()
+                    if (incoming.updatedAtUtcMs <= 0L) return@mapNotNull null
+                    val boundedUpdatedAt = incoming.updatedAtUtcMs.coerceAtMost(now + 5 * 60_000L)
+                    val cur = existingById[safeId]
+                    if (cur == null || boundedUpdatedAt > cur.updatedAtUtcMs) {
+                        SharedPlaceEntity(
+                            placeId = safeId,
+                            name = sanitizeUserText(incoming.name.trim(), maxLen = 32).ifBlank { "Место" },
+                            emoji = sanitizeUserText(incoming.emoji.trim(), maxLen = 8).ifBlank { "📍" },
+                            lat = incoming.lat,
+                            lng = incoming.lng,
+                            radiusMeters = incoming.radiusMeters.coerceIn(50f, 500f),
+                            updatedAtUtcMs = boundedUpdatedAt,
+                            isDeleted = incoming.isDeleted,
+                        )
+                    } else null
+                }
+                .toList()
             if (merged.isNotEmpty()) {
                 sharedPlaceDao().upsertAll(merged)
-                val prev = partnerDao().getPartnerState()
-                if (prev?.lat != null && prev.lng != null) {
-                    val active = sharedPlaceDao().listActiveOnce()
+                val active = sharedPlaceDao().listActiveOnce()
+                partnerDao().updateSafely { prev ->
+                    if (prev?.lat == null || prev.lng == null) return@updateSafely null
                     val eval = SharedPlaceMonitor.evaluatePartnerPlace(
                         lat = prev.lat,
                         lng = prev.lng,
@@ -353,22 +568,28 @@ class AppContainer internal constructor(
                         places = active,
                         previousPlaceId = prev.currentPlaceId,
                     )
-                    partnerDao().upsert(
-                        prev.copy(
-                            currentPlaceId = eval.currentPlace?.placeId,
-                            currentPlaceName = eval.currentPlace?.name,
-                            currentPlaceEmoji = eval.currentPlace?.emoji,
-                        )
+                    prev.copy(
+                        currentPlaceId = eval.currentPlace?.placeId,
+                        currentPlaceName = eval.currentPlace?.name,
+                        currentPlaceEmoji = eval.currentPlace?.emoji,
                     )
                 }
                 TogetherWidgetProvider.refreshAll(application)
             }
         }
         peerChannelManager.onPulseReceived = { pulse ->
+            recordPulseEvent(pulse.pulseType, fromPartner = true, timestampUtcMs = pulse.timestampUtcMs)
             _incomingPulses.tryEmit(pulse)
             appScope.launch(Dispatchers.IO) {
+                val settings = prefsStore.loadSettings()
                 val partnerName = runCatching { partnerDao().getPartnerState()?.displayName }.getOrNull()
-                pulseNotifications.notifyIncomingPulse(pulse, partnerName)
+                pulseNotifications.notifyIncomingPulse(
+                    pulse = pulse,
+                    partnerDisplayName = partnerName,
+                    appLockEnabled = settings.appLockEnabled,
+                    settings = settings,
+                    appInForeground = isUiInForeground,
+                )
             }
         }
         peerChannelManager.onHistoryMessageReceived = { msg ->
@@ -384,7 +605,9 @@ class AppContainer internal constructor(
             appScope.launch(Dispatchers.IO) {
                 val s = prefsStore.loadSettings()
                 val now = System.currentTimeMillis()
-                if (s.selfMoodText.isNotBlank() && (s.selfMoodExpiresAtUtcMs == 0L || s.selfMoodExpiresAtUtcMs > now)) {
+                val hasActiveMood = s.selfMoodText.isNotBlank() && (s.selfMoodExpiresAtUtcMs == 0L || s.selfMoodExpiresAtUtcMs > now)
+                val hasRecentClear = s.selfMoodText.isBlank() && s.selfMoodUpdatedAtUtcMs > 0L && (now - s.selfMoodUpdatedAtUtcMs) < 24 * 3_600_000L
+                if (hasActiveMood || hasRecentClear) {
                     syncSelfMoodNoteNow()
                 }
                 if (sharedPlaceDao().listAllOnce().isNotEmpty()) {
@@ -439,17 +662,69 @@ class AppContainer internal constructor(
         )
     }
 
-    suspend fun wipeAllData() {
-        wakeScheduler.cancel()
-        locationEngine.reset()
-        cachedHistoryRecorder = null
-        cachedRecorderDb = null
-        peerChannelManager.stopAll()
-        val oldDb = synchronized(dbLock) {
-            _database.also { _database = null }
+    suspend fun wipeAllData() = wipeMutex.withLock {
+        isWiping = true
+        try {
+            wakeScheduler.cancelAll()
+            pulseNotifications.resetAndCancelAll()
+            locationEngine.reset()
+            cachedHistoryRecorder = null
+            cachedRecorderDb = null
+            peerChannelManager.stopAll()
+            _recentPulses.value = emptyList()
+            val oldDb = synchronized(dbLock) {
+                _database.also { _database = null }
+            }
+            prefsStore.wipeAll(oldDb, application)
+            diagnosticLogger.clearLogs()
+            diagnosticLogger.updateStates(
+                appState = "INITIALIZED",
+                torState = torManager.status.value.name,
+                onionServiceState = "STOPPED",
+                p2pState = "DISCONNECTED",
+                cryptoSessionState = "IDLE",
+                databaseState = "WIPED",
+                keystoreVaultState = "KEYSTORE_NEW",
+                locationState = "STOPPED",
+            )
+            dbGeneration.value = dbGeneration.value + 1
+        } finally {
+            isWiping = false
         }
-        prefsStore.wipeAll(oldDb, application)
-        dbGeneration.value = dbGeneration.value + 1
+    }
+
+    fun clearRecentPulses() {
+        _recentPulses.value = emptyList()
+    }
+
+    private fun buildSafeSystemStateLines(): String {
+        val s = prefsStore.loadSettings()
+        val perm = dev.together.p2p.permissions.PermissionStateChecker.check(application)
+        val pairedVerified = prefsStore.loadPairConfig()?.sasVerified == true
+        val trackingMode = when {
+            s.isInvisiblePaused -> "PAUSED"
+            s.liveModeEnabled -> "LIVE"
+            else -> "BALANCED"
+        }
+        return buildString {
+            appendLine("BuildFlavor=${if (BuildConfig.ENABLE_SELF_UPDATE) "github" else "play"}")
+            appendLine("MapProvider=${s.mapProvider.name}")
+            appendLine("BridgeMode=${s.bridgeMode.name}")
+            appendLine("TrackingMode=$trackingMode")
+            appendLine("PairedVerified=$pairedVerified")
+            appendLine("FineLocationPerm=${perm.fineLocation}")
+            appendLine("BgLocationPerm=${perm.backgroundLocation}")
+            appendLine("NotificationsPerm=${perm.notifications}")
+            appendLine("BatteryOptIgnored=${perm.batteryOptimizationIgnored}")
+        }
+    }
+
+    private companion object {
+        const val MAX_SYNCED_PLACES = 100
+        private val CNTRL_REGEX = Regex("[\\p{Cntrl}&&[^\\n]]")
+
+        fun sanitizeUserText(raw: String, maxLen: Int): String =
+            raw.replace(CNTRL_REGEX, "").take(maxLen)
     }
 }
 

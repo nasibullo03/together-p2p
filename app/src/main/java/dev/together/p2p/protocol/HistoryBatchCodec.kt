@@ -20,7 +20,11 @@ data class HistoryPointWire(
  * anchored on `HistoryBatchPacket(baseLatE6, baseLngE6, baseTsMs)` for compact P2P sync.
  */
 object HistoryBatchCodec {
+    const val MAX_POINTS_PER_BATCH = 2_000
+    private const val MIN_ENCODED_BYTES_PER_POINT = 8L
+
     fun encodeBatch(batchId: Long, points: List<HistoryPointWire>): PeerMessage.HistoryBatchPacket {
+        require(points.size <= MAX_POINTS_PER_BATCH) { "Cannot encode more than $MAX_POINTS_PER_BATCH points in one batch" }
         if (points.isEmpty()) {
             return PeerMessage.HistoryBatchPacket(
                 batchId = batchId,
@@ -78,7 +82,14 @@ object HistoryBatchCodec {
 
     fun decodeBatch(packet: PeerMessage.HistoryBatchPacket): List<HistoryPointWire> {
         if (packet.count <= 0 || packet.packedDeltas.isEmpty()) return emptyList()
+        require(packet.count <= MAX_POINTS_PER_BATCH) {
+            "History batch count ${packet.count} exceeds limit $MAX_POINTS_PER_BATCH"
+        }
         val data = packet.packedDeltas
+        val minRequiredBytes = packet.count.toLong() * MIN_ENCODED_BYTES_PER_POINT
+        require(data.size.toLong() >= minRequiredBytes) {
+            "Truncated history batch: ${data.size} bytes for ${packet.count} points"
+        }
         val reader = ByteReader(data)
         val result = ArrayList<HistoryPointWire>(packet.count)
 
@@ -89,14 +100,22 @@ object HistoryBatchCodec {
 
         val activities = ActivityState.entries
         for (i in 0 until packet.count) {
-            if (!reader.hasRemaining()) break
-            val dLat = reader.readZigZagVarLong().toInt()
-            val dLng = reader.readZigZagVarLong().toInt()
+            val dLatLong = reader.readZigZagVarLong()
+            val dLngLong = reader.readZigZagVarLong()
+            require(dLatLong in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong() && dLngLong in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) {
+                "History delta out of 32-bit coordinate range"
+            }
+            val dLat = dLatLong.toInt()
+            val dLng = dLngLong.toInt()
             val dTs = reader.readZigZagVarLong()
             val dSeq = reader.readZigZagVarLong()
 
-            val accMeters = (reader.readVarInt() * 4).toFloat()
-            val speedMps = reader.readVarInt() / 10f
+            val accBucket = reader.readVarInt()
+            require(accBucket in 0..25_000) { "Accuracy bucket out of bounds: $accBucket" }
+            val accMeters = (accBucket * 4).toFloat()
+            val speedTenths = reader.readVarInt()
+            require(speedTenths in 0..5_000) { "Speed out of bounds: $speedTenths" }
+            val speedMps = speedTenths / 10f
             val bearingDeg = (reader.readUnsignedByte() * 2).toFloat()
             val flags = reader.readUnsignedByte()
 
@@ -109,10 +128,16 @@ object HistoryBatchCodec {
             val activity = activities.getOrElse(actOrd) { ActivityState.STILL }
             val isGapBreak = (flags and 0x01) != 0
 
+            val decodedLat = latE6 / 1_000_000.0
+            val decodedLng = lngE6 / 1_000_000.0
+            require(decodedLat.isFinite() && decodedLat in -90.0..90.0 && decodedLng.isFinite() && decodedLng in -180.0..180.0) {
+                "Decoded coordinate out of valid geographic bounds"
+            }
+
             result.add(
                 HistoryPointWire(
-                    lat = latE6 / 1_000_000.0,
-                    lng = lngE6 / 1_000_000.0,
+                    lat = decodedLat,
+                    lng = decodedLng,
                     timestampUtcMs = tsMs,
                     accuracyMeters = accMeters,
                     speedMps = speedMps,
@@ -128,6 +153,7 @@ object HistoryBatchCodec {
             prevTsMs = tsMs
             prevSeqId = seqId
         }
+        require(!reader.hasRemaining()) { "Trailing unparsed bytes in history batch" }
         return result
     }
 
@@ -156,14 +182,16 @@ object HistoryBatchCodec {
         fun hasRemaining(): Boolean = pos < buf.size
 
         fun readUnsignedByte(): Int {
-            if (pos >= buf.size) return 0
+            require(pos < buf.size) { "Truncated history batch (EOF at byte $pos)" }
             return buf[pos++].toInt() and 0xFF
         }
 
         fun readVarInt(): Int {
             var shift = 0
             var acc = 0
-            while (pos < buf.size && shift < 35) {
+            while (true) {
+                require(pos < buf.size) { "Truncated varint in history batch" }
+                require(shift < 35) { "Malformed varint overflow" }
                 val b = buf[pos++].toInt() and 0xFF
                 acc = acc or ((b and 0x7F) shl shift)
                 if ((b and 0x80) == 0) break
@@ -175,7 +203,9 @@ object HistoryBatchCodec {
         fun readZigZagVarLong(): Long {
             var shift = 0
             var acc = 0L
-            while (pos < buf.size && shift < 70) {
+            while (true) {
+                require(pos < buf.size) { "Truncated zigzag varlong in history batch" }
+                require(shift < 70) { "Malformed zigzag varlong overflow" }
                 val b = (buf[pos++].toLong() and 0xFFL)
                 acc = acc or ((b and 0x7FL) shl shift)
                 if ((b and 0x80L) == 0L) break

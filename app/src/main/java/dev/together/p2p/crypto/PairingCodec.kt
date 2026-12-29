@@ -7,16 +7,19 @@ import java.util.Base64
 object PairingCodec {
 
     private const val URI_PREFIX = "tg2p://pair?d="
-    private const val EXPECTED_VERSION = 1
+    const val CURRENT_VERSION = 2
+    private const val MIN_SUPPORTED_VERSION = CURRENT_VERSION
     private const val ONION_LEN = 62
     private const val BODY_LEN = 1 + 32 + 32 + 32 + 16 + ONION_LEN
     private const val TOTAL_LEN = BODY_LEN + 4
 
     fun encode(bundle: PairBundle): String {
-        require(bundle.version == EXPECTED_VERSION) { "Unsupported bundle version" }
-        require(bundle.identityX25519Pub.size == 32)
-        require(bundle.identityEd25519Pub.size == 32)
-        require(bundle.clientAuthX25519Pub.size == 32)
+        require(bundle.version in MIN_SUPPORTED_VERSION..CURRENT_VERSION) { "Unsupported bundle version" }
+        require(bundle.identityX25519Pub.size == 32 && !bundle.identityX25519Pub.all { it == 0.toByte() })
+        require(bundle.identityEd25519Pub.size == 32 && !bundle.identityEd25519Pub.all { it == 0.toByte() })
+        require(bundle.clientAuthX25519Pub.size == 32 && !bundle.clientAuthX25519Pub.all { it == 0.toByte() }) {
+            "Invalid zero client-auth key"
+        }
         require(bundle.pairingNonce.size == 16)
         require(CryptoEngine.isValidTorV3Address(bundle.onionAddress)) { "Invalid Tor v3 onion" }
 
@@ -49,12 +52,15 @@ object PairingCodec {
 
         val buf = ByteBuffer.wrap(body)
         val version = buf.get().toInt() and 0xFF
-        require(version == EXPECTED_VERSION) { "Unsupported pairing version: $version" }
+        require(version in MIN_SUPPORTED_VERSION..CURRENT_VERSION) { "Unsupported pairing version: $version" }
 
         val idX = ByteArray(32).also { buf.get(it) }
         val idEd = ByteArray(32).also { buf.get(it) }
         val clientAuth = ByteArray(32).also { buf.get(it) }
         val nonce = ByteArray(16).also { buf.get(it) }
+        require(!idX.all { it == 0.toByte() }) { "Invalid zero X25519 key" }
+        require(!idEd.all { it == 0.toByte() }) { "Invalid zero Ed25519 key" }
+        require(!clientAuth.all { it == 0.toByte() }) { "Invalid zero client-auth X25519 key" }
         val onionBytes = ByteArray(ONION_LEN).also { buf.get(it) }
         val onion = String(onionBytes, Charsets.US_ASCII).lowercase()
         require(CryptoEngine.isValidTorV3Address(onion)) { "Invalid Tor v3 address" }

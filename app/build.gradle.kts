@@ -8,7 +8,8 @@ plugins {
 }
 
 val enableGoogleMaps = (project.findProperty("enableGoogleMaps") as? String)?.toBoolean() ?: false
-val mapsApiKey = (project.findProperty("mapsApiKey") as? String) ?: ""
+val enableAbiSplits = (project.findProperty("enableAbiSplits") as? String)?.toBoolean() ?: false
+val requireReleaseSigning = (project.findProperty("requireReleaseSigning") as? String)?.toBoolean() ?: false
 
 val keystoreProperties = Properties()
 val keystorePropsFile = rootProject.file("keystore.properties")
@@ -29,6 +30,10 @@ val hasReleaseSigning = !releaseStoreFilePath.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank() &&
     file(releaseStoreFilePath).exists()
 
+if (requireReleaseSigning && !hasReleaseSigning) {
+    error("Release signing requested (-PrequireReleaseSigning=true) but keystore credentials or file are missing.")
+}
+
 android {
     namespace = "dev.together.p2p"
     compileSdk = 36
@@ -37,13 +42,13 @@ android {
         applicationId = "dev.together.p2p"
         minSdk = 29
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.5.0"
+        versionCode = 8
+        versionName = "1.5.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("boolean", "ENABLE_GOOGLE_MAPS", enableGoogleMaps.toString())
         buildConfigField("String", "GITHUB_REPO", "\"nasibullo03/together-p2p\"")
-        manifestPlaceholders["MAPS_API_KEY"] = mapsApiKey
+        buildConfigField("String", "TOR_ANDROID_VERSION", "\"${libs.versions.torAndroid.get()}\"")
     }
 
     flavorDimensions += "distribution"
@@ -88,9 +93,7 @@ android {
         }
     }
 
-    val isBundleBuild = gradle.startParameter.taskNames.any { it.contains("bundle", ignoreCase = true) }
-    val isReleaseApkBuild = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
-    if (!isBundleBuild && isReleaseApkBuild) {
+    if (enableAbiSplits) {
         splits {
             abi {
                 isEnable = true
@@ -120,6 +123,9 @@ android {
     }
 
     packaging {
+        jniLibs {
+            excludes += setOf("**/x86/**", "lib/x86/**")
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/versions/9/OSGI-INF/MANIFEST.MF"
@@ -156,6 +162,7 @@ dependencies {
     implementation(libs.androidx.sqlite.ktx)
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.androidx.biometric)
+    implementation(libs.androidx.exifinterface)
 
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)
@@ -178,7 +185,6 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.test.core)
-    testImplementation(libs.androidx.test.ext.junit)
     testImplementation(libs.androidx.work.testing)
     testImplementation(libs.androidx.compose.ui.test.junit4)
 }

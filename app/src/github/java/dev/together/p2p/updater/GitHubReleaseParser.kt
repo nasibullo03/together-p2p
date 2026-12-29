@@ -1,21 +1,11 @@
 package dev.together.p2p.updater
 
+import android.net.Uri
 import android.os.Build
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
-
-data class GitHubReleaseInfo(
-    val tagName: String,
-    val title: String,
-    val notes: String,
-    val htmlUrl: String,
-    val apkAssetName: String,
-    val apkDownloadUrl: String,
-    val apkSizeBytes: Long,
-    val checksumAssetUrl: String?,
-)
 
 @Serializable
 private data class RawReleaseDto(
@@ -98,7 +88,7 @@ object GitHubReleaseParser {
             )
         }
         val preferredApk = selectPreferredApk(candidates, preferredAbis) ?: return null
-        val checksumUrl = selectChecksumUrl(candidates)
+        val checksumUrl = selectChecksumUrl(candidates, preferredApk.name)
         return GitHubReleaseInfo(
             tagName = cleanTag,
             title = cleanTag,
@@ -145,7 +135,7 @@ object GitHubReleaseParser {
     private fun toReleaseInfo(dto: RawReleaseDto, preferredAbis: List<String>): GitHubReleaseInfo? {
         if (dto.draft || dto.prerelease || dto.tagName.isBlank()) return null
         val preferredApk = selectPreferredApk(dto.assets, preferredAbis) ?: return null
-        val checksumUrl = selectChecksumUrl(dto.assets)
+        val checksumUrl = selectChecksumUrl(dto.assets, preferredApk.name)
         return GitHubReleaseInfo(
             tagName = dto.tagName.trim(),
             title = dto.name.ifBlank { dto.tagName }.trim(),
@@ -161,22 +151,27 @@ object GitHubReleaseParser {
     private fun selectPreferredApk(assets: List<RawAssetDto>, preferredAbis: List<String>): RawAssetDto? {
         val validApks = assets.filter {
             it.name.endsWith(".apk", ignoreCase = true) &&
-                it.downloadUrl.startsWith("https://") &&
+                isTrustedGitHubAssetUrl(it.downloadUrl) &&
                 !it.name.contains("debug", ignoreCase = true) &&
                 !it.name.contains("unsigned", ignoreCase = true)
         }
         val nonPlay = validApks.filter { !it.name.contains("play", ignoreCase = true) }
-        val pool = nonPlay.ifEmpty { validApks }
-        val githubPool = pool.filter { it.name.contains("github", ignoreCase = true) }.ifEmpty { pool }
+        if (nonPlay.isEmpty()) return null
+        val githubPool = nonPlay.filter { it.name.contains("github", ignoreCase = true) }.ifEmpty { nonPlay }
 
         for (abi in preferredAbis) {
             val abiMatch = githubPool.firstOrNull { matchesAbiToken(it.name, abi) }
             if (abiMatch != null) return abiMatch
         }
 
+        // Universal APK excludes lib/x86/**; never offer it to 32-bit x86-only devices.
+        if (preferredAbis.isNotEmpty() && preferredAbis.all { it.equals("x86", ignoreCase = true) }) {
+            return null
+        }
+
         return githubPool.firstOrNull { it.name.contains("universal", ignoreCase = true) }
             ?: githubPool.firstOrNull { asset -> knownAbiTokens.none { abi -> matchesAbiToken(asset.name, abi) } }
-            ?: githubPool.firstOrNull()
+            ?: if (preferredAbis.isEmpty()) githubPool.firstOrNull() else null
     }
 
     private fun matchesAbiToken(assetName: String, abi: String): Boolean {
@@ -185,11 +180,22 @@ object GitHubReleaseParser {
         return pattern.containsMatchIn(assetName)
     }
 
-    private fun selectChecksumUrl(assets: List<RawAssetDto>): String? =
-        assets.firstOrNull {
-            (it.name.equals("SHA256SUMS.txt", ignoreCase = true) || it.name.endsWith(".sha256", ignoreCase = true)) &&
-                it.downloadUrl.startsWith("https://")
-        }?.downloadUrl
+    private fun selectChecksumUrl(assets: List<RawAssetDto>, targetApkName: String): String? {
+        val httpsAssets = assets.filter { isTrustedGitHubAssetUrl(it.downloadUrl) }
+        return httpsAssets.firstOrNull { it.name.equals("SHA256SUMS.txt", ignoreCase = true) }?.downloadUrl
+            ?: httpsAssets.firstOrNull { it.name.equals("$targetApkName.sha256", ignoreCase = true) }?.downloadUrl
+            ?: httpsAssets.firstOrNull { it.name.endsWith(".sha256", ignoreCase = true) }?.downloadUrl
+    }
+
+    private fun isTrustedGitHubAssetUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("https://", ignoreCase = true)) return false
+        val host = runCatching { Uri.parse(trimmed).host?.lowercase() }.getOrNull().orEmpty()
+        return host == "github.com" ||
+            host == "api.github.com" ||
+            host == "githubusercontent.com" ||
+            host.endsWith(".githubusercontent.com")
+    }
 
     private fun isPreReleaseTag(tag: String): Boolean {
         val clean = tag.trim().removePrefix("v").removePrefix("V")

@@ -45,6 +45,11 @@ fun DisclosureScreen(
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Text(
+                    text = "Шаг 2 из 4 · Прозрачное согласие",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
                         imageVector = Icons.Outlined.LocationOn,
@@ -99,7 +104,7 @@ fun DisclosureScreen(
                         .fillMaxWidth()
                         .height(48.dp),
                 ) {
-                    Text("Не сейчас (только принимать координаты)")
+                    Text("Не сейчас (без передачи своей геопозиции)")
                 }
             }
         }

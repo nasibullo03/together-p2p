@@ -334,7 +334,7 @@ class ReviewFixRegressionTest {
         val partnerCa = CryptoEngine.generateClientAuthKeyPair()
         val partnerNonce = ByteArray(16) { 0x44 }
         val partnerBundle = PairBundle(
-            version = 1,
+            version = PairingCodec.CURRENT_VERSION,
             identityX25519Pub = partnerId.x25519Public,
             identityEd25519Pub = partnerId.ed25519Public,
             clientAuthX25519Pub = partnerCa.publicKey,
@@ -342,10 +342,16 @@ class ReviewFixRegressionTest {
             pairingNonce = partnerNonce,
         )
         val exportedParsed = PairingCodec.decode(exportedUri).getOrThrow()
-        val partnerDerivedSecret = CryptoEngine.derivePairRootSecret(
+        val partnerDerivedSecret = CryptoEngine.derivePairRootSecretV2(
             selfX25519Priv = partnerId.x25519Private,
             selfX25519Pub = partnerId.x25519Public,
             partnerX25519Pub = exportedParsed.identityX25519Pub,
+            selfEd25519Pub = partnerId.ed25519Public,
+            partnerEd25519Pub = exportedParsed.identityEd25519Pub,
+            selfClientAuthPub = partnerCa.publicKey,
+            partnerClientAuthPub = exportedParsed.clientAuthX25519Pub,
+            selfOnionAddress = partnerBundle.onionAddress,
+            partnerOnionAddress = exportedParsed.onionAddress,
             selfNonce = partnerNonce,
             partnerNonce = exportedParsed.pairingNonce,
         )
@@ -373,7 +379,7 @@ class ReviewFixRegressionTest {
         val partnerCa = CryptoEngine.generateClientAuthKeyPair()
         val partnerUri = PairingCodec.encode(
             PairBundle(
-                version = 1,
+                version = PairingCodec.CURRENT_VERSION,
                 identityX25519Pub = partnerId.x25519Public,
                 identityEd25519Pub = partnerId.ed25519Public,
                 clientAuthX25519Pub = partnerCa.publicKey,
@@ -470,7 +476,7 @@ class ReviewFixRegressionTest {
 
         val p1 = CryptoEngine.generateIdentityKeys()
         val p1Uri = PairingCodec.encode(
-            PairBundle(1, p1.x25519Public, p1.ed25519Public, CryptoEngine.generateClientAuthKeyPair().publicKey, CryptoEngine.ed25519SeedToTorV3Address(p1.ed25519PrivateSeed), ByteArray(16) { 1 })
+            PairBundle(PairingCodec.CURRENT_VERSION, p1.x25519Public, p1.ed25519Public, CryptoEngine.generateClientAuthKeyPair().publicKey, CryptoEngine.ed25519SeedToTorV3Address(p1.ed25519PrivateSeed), ByteArray(16) { 1 })
         )
         coord.markSelfCodeShared()
         coord.importPartnerCode(p1Uri)
@@ -480,7 +486,7 @@ class ReviewFixRegressionTest {
 
         val p2 = CryptoEngine.generateIdentityKeys()
         val p2Uri = PairingCodec.encode(
-            PairBundle(1, p2.x25519Public, p2.ed25519Public, CryptoEngine.generateClientAuthKeyPair().publicKey, CryptoEngine.ed25519SeedToTorV3Address(p2.ed25519PrivateSeed), ByteArray(16) { 2 })
+            PairBundle(PairingCodec.CURRENT_VERSION, p2.x25519Public, p2.ed25519Public, CryptoEngine.generateClientAuthKeyPair().publicKey, CryptoEngine.ed25519SeedToTorV3Address(p2.ed25519PrivateSeed), ByteArray(16) { 2 })
         )
         coord.requestOverwriteWithUri(p2Uri)
         assertNotNull(coord.state.value.pendingOverwriteUri)

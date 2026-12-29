@@ -290,7 +290,10 @@ class Stage3RomanticFeaturesTest {
         val posted = shadowNm.allNotifications
         assertEquals(2, posted.size)
         val pulseNotif = posted.first { it.actions?.isNotEmpty() == true }
-        assertTrue(pulseNotif.actions.any { it.title.toString().contains("Ответить") })
+        assertEquals(3, pulseNotif.actions.size)
+        assertTrue(pulseNotif.actions.any { it.title.toString().contains("Скучаю") })
+        assertTrue(pulseNotif.actions.any { it.title.toString().contains("Привет") })
+        assertTrue(pulseNotif.actions.any { it.title.toString().contains("Как ты") })
     }
 
     @Test

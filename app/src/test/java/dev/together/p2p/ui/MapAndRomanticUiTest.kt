@@ -165,7 +165,7 @@ class MapAndRomanticUiTest {
         val pCa = CryptoEngine.generateClientAuthKeyPair()
         val uri = PairingCodec.encode(
             PairBundle(
-                version = 1,
+                version = PairingCodec.CURRENT_VERSION,
                 identityX25519Pub = pId.x25519Public,
                 identityEd25519Pub = pId.ed25519Public,
                 clientAuthX25519Pub = pCa.publicKey,

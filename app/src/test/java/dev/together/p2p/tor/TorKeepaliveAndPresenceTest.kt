@@ -25,6 +25,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -114,12 +115,82 @@ class TorKeepaliveAndPresenceTest {
             activityState = ActivityState.WALKING,
             timestampUtcMs = 1_700_000_000_000L,
             isPaused = false,
-            protocolCaps = PeerMessage.CAP_V2_FEATURES,
+            protocolCaps = PeerMessage.CURRENT_PROTOCOL_CAPS,
         )
         val encoded = PeerMessage.encode(loc)
-        val decoded = PeerMessage.decode(encoded) as PeerMessage.LocationPacket
-        assertEquals(PeerMessage.CAP_V2_FEATURES, decoded.protocolCaps)
+        // Outer polymorphic array is indefinite-length [discriminator, {fields...}] -> ends with 0xFF (map break), 0xFF (array break).
+        assertTrue(encoded.size >= 4 && encoded[encoded.size - 1] == 0xFF.toByte() && encoded[encoded.size - 2] == 0xFF.toByte())
+        val extraKey = byteArrayOf(0x6B) + "futureExtra".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x07)
+        val withUnknownField = encoded.copyOfRange(0, encoded.size - 2) + extraKey + encoded.copyOfRange(encoded.size - 2, encoded.size)
+        val decoded = PeerMessage.decode(withUnknownField) as PeerMessage.LocationPacket
+        assertEquals(PeerMessage.CURRENT_PROTOCOL_CAPS, decoded.protocolCaps)
         assertEquals(99L, decoded.seqId)
+        assertEquals(ActivityState.WALKING, decoded.activityState)
+    }
+
+    @Test(timeout = 15_000L)
+    fun forgedPresenceProbeIdIsRejectedAndMoodNoteAdvertisesCurrentCaps(): Unit = runBlocking {
+        val mood = PeerMessage.MoodNotePacket(1L, "❤️", "hi", 100L, 0L)
+        assertEquals(PeerMessage.CURRENT_PROTOCOL_CAPS, mood.protocolCaps)
+
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val db = AppDatabase.createInMemory(ctx)
+        val prefs = SecurePrefsStore(ctx, TestCipher(), fileName = "pong_guard_${System.nanoTime()}.enc")
+        val idA = CryptoEngine.generateIdentityKeys()
+        val idB = CryptoEngine.generateIdentityKeys()
+        val caA = CryptoEngine.generateClientAuthKeyPair()
+        val caB = CryptoEngine.generateClientAuthKeyPair()
+        val root = CryptoEngine.derivePairRootSecret(idA.x25519Private, idA.x25519Public, idB.x25519Public, ByteArray(16) { 1 }, ByteArray(16) { 2 })
+        prefs.saveIdentityKeys(idA, caA)
+        prefs.savePairConfig(PairConfig(idB.x25519Public, idB.ed25519Public, caB.publicKey, CryptoEngine.ed25519SeedToTorV3Address(idB.ed25519PrivateSeed), root, "roleA", true))
+        val tor = TorTransportManager(ctx, scope)
+        val channel = PeerChannelManager(
+            context = ctx,
+            scope = scope,
+            prefsStore = prefs,
+            outboxProvider = { OutboxRepository(db.outboxDao()) },
+            partnerDaoProvider = { db.partnerDao() },
+            torManager = tor,
+        )
+        val (pairA, pairB) = establishSocketAndSessions(idA, idB, root)
+        val clientOut = java.util.concurrent.CopyOnWriteArrayList<PeerMessage>()
+        val tRead = Thread {
+            runCatching {
+                while (true) {
+                    val f = FrameCodec.readFrame(pairB.first.getInputStream())
+                    clientOut += pairB.second.decryptMessage(f)
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        channel.installTestSessionWithDirection(pairA.first, pairA.second, isOutbound = true)
+        delay(120L)
+
+        // Send a forged PresencePongPacket with unknown probeId -> must be ignored cleanly
+        FrameCodec.writeFrame(
+            pairB.first.getOutputStream(),
+            pairB.second.encryptMessage(
+                PeerMessage.PresencePongPacket(
+                    probeId = 999999L,
+                    clientTimestampMs = 1L,
+                    responderTimestampMs = System.currentTimeMillis(),
+                    isPaused = false,
+                    batteryPct = 55,
+                    isCharging = false,
+                    activityState = ActivityState.WALKING,
+                    displayName = "Spoof",
+                    avatarSha256 = null,
+                )
+            )
+        )
+        pairB.first.getOutputStream().flush()
+        delay(150L)
+        assertNull("Forged PresencePongPacket without matching probeId must be rejected", channel.presenceStatus.value)
+
+        channel.stopAll()
+        runCatching { pairB.first.close(); pairA.first.close(); tRead.join(500) }
+        db.close()
+        scope.cancel()
     }
 
     @Test(timeout = 15_000L)
@@ -255,7 +326,11 @@ class TorKeepaliveAndPresenceTest {
             delay(50L)
         }
 
-        assertTrue("Expected V2 manifest or probe response", probeSent || peerReceived.any { it is PeerMessage.ProfilePacket })
+        assertTrue("probePartnerPresenceNow must succeed on live session", probeSent)
+        assertTrue(
+            "Expected peer B to receive real PresenceProbePacket",
+            peerReceived.any { it is PeerMessage.PresenceProbePacket && it.probeId == 42L },
+        )
         assertNotNull("Expected PresenceSnapshot after Pong", mgr.presenceStatus.value)
         assertTrue(
             "Expected ProfileRequestPacket when avatarSha256 differs from cached DB",

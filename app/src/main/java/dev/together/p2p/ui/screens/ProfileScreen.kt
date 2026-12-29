@@ -25,6 +25,7 @@ import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -36,6 +37,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -64,12 +67,24 @@ fun ProfileScreen(
     canNavigateBack: Boolean,
     onBack: () -> Unit,
     onPickAvatar: (Uri) -> Unit,
-    onRemoveAvatar: () -> Unit = {},
     onSaveAndContinue: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onRemoveAvatar: () -> Unit = {},
+    onClearStatusBanner: () -> Unit = {},
+    statusMessage: String? = null,
+    statusIsError: Boolean = false,
+    isProcessingAvatar: Boolean = false,
 ) {
-    var nameInput by rememberSaveable(profile.displayName) {
+    var nameInput by rememberSaveable {
         mutableStateOf(profile.displayName)
+    }
+    LaunchedEffect(profile.displayName) {
+        if (nameInput.isBlank() && profile.displayName.isNotBlank()) {
+            nameInput = profile.displayName
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { onClearStatusBanner() }
     }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -86,10 +101,7 @@ fun ProfileScreen(
         profile.avatarSha256,
     ) {
         value = withContext(Dispatchers.IO) {
-            profile.avatarPath?.let { path ->
-                val f = File(path)
-                if (f.exists()) BitmapFactory.decodeFile(f.absolutePath) else null
-            }
+            dev.together.p2p.storage.AvatarProcessor.decodeAvatarBitmap(profile.avatarPath)
         }
     }
 
@@ -150,8 +162,37 @@ fun ProfileScreen(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                     )
                 },
+                enabled = !isProcessingAvatar,
             ) {
-                Text("Выбрать фото (EXIF удаляется)")
+                if (isProcessingAvatar) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(modifier = Modifier.size(8.dp))
+                }
+                Text(if (isProcessingAvatar) "Обработка…" else "Выбрать фото (EXIF удаляется)")
+            }
+
+            if (!statusMessage.isNullOrBlank()) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (statusIsError) {
+                            MaterialTheme.colorScheme.errorContainer
+                        } else {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        },
+                    ),
+                ) {
+                    Text(
+                        text = statusMessage,
+                        color = if (statusIsError) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
             }
 
             if (profile.avatarPath != null) {
@@ -188,7 +229,7 @@ fun ProfileScreen(
                         fontFamily = FontFamily.Monospace,
                     )
                     Text(
-                        text = "Ключи созданы в Android Keystore без телефона, почты и сервера.",
+                        text = "Ключи Ed25519/X25519 созданы локально (BouncyCastle) и шифруются ключом Android Keystore AES-256-GCM — без телефона, почты и сервера.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }

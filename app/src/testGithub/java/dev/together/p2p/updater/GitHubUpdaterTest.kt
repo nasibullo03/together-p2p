@@ -231,11 +231,11 @@ class GitHubUpdaterTest {
               "draft": false,
               "prerelease": false,
               "assets": [
-                { "name": "together-p2p-play-release.apk", "size": 52000000, "browser_download_url": "https://example.com/play.apk" },
-                { "name": "together-p2p-github-x86_64-release.apk", "size": 62000000, "browser_download_url": "https://example.com/x86_64.apk" },
-                { "name": "together-p2p-github-armeabi-v7a-release.apk", "size": 51000000, "browser_download_url": "https://example.com/armv7.apk" },
-                { "name": "together-p2p-github-arm64-v8a-release.apk", "size": 58000000, "browser_download_url": "https://example.com/arm64.apk" },
-                { "name": "together-p2p-github-release.apk", "size": 183000000, "browser_download_url": "https://example.com/universal.apk" }
+                { "name": "together-p2p-play-release.apk", "size": 52000000, "browser_download_url": "https://github.com/nasibullo03/together-p2p/releases/download/v1.4.0/together-p2p-play-release.apk" },
+                { "name": "together-p2p-github-x86_64-release.apk", "size": 62000000, "browser_download_url": "https://github.com/nasibullo03/together-p2p/releases/download/v1.4.0/together-p2p-github-x86_64-release.apk" },
+                { "name": "together-p2p-github-armeabi-v7a-release.apk", "size": 51000000, "browser_download_url": "https://github.com/nasibullo03/together-p2p/releases/download/v1.4.0/together-p2p-github-armeabi-v7a-release.apk" },
+                { "name": "together-p2p-github-arm64-v8a-release.apk", "size": 58000000, "browser_download_url": "https://github.com/nasibullo03/together-p2p/releases/download/v1.4.0/together-p2p-github-arm64-v8a-release.apk" },
+                { "name": "together-p2p-github-release.apk", "size": 183000000, "browser_download_url": "https://github.com/nasibullo03/together-p2p/releases/download/v1.4.0/together-p2p-github-release.apk" }
               ]
             }
         """.trimIndent()
@@ -246,9 +246,22 @@ class GitHubUpdaterTest {
         val armv7 = GitHubReleaseParser.parseLatestRelease(multiAbiJson, preferredAbis = listOf("armeabi-v7a"))
         assertEquals("together-p2p-github-armeabi-v7a-release.apk", armv7?.apkAssetName)
 
-        // 32-bit "x86" must NOT match "x86_64" -> must select universal fallback
+        // 32-bit "x86" must NOT match "x86_64" OR universal (which strips lib/x86/**)
         val x86Fallback = GitHubReleaseParser.parseLatestRelease(multiAbiJson, preferredAbis = listOf("x86"))
-        assertEquals("together-p2p-github-release.apk", x86Fallback?.apkAssetName)
+        assertNull("x86-only devices must not receive universal APK lacking lib/x86", x86Fallback)
+
+        // Non-GitHub CDN domain must be rejected
+        val untrustedJson = """
+            {
+              "tag_name": "v1.4.0",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                { "name": "together-p2p-github-release.apk", "size": 50000000, "browser_download_url": "https://evil.example.com/app.apk" }
+              ]
+            }
+        """.trimIndent()
+        assertNull("Non-GitHub APK host must be rejected", GitHubReleaseParser.parseLatestRelease(untrustedJson))
 
         val webHtml = """
             <a href="/nasibullo03/together-p2p/releases/download/v1.4.0/together-p2p-github-x86_64-release.apk">x86_64</a>

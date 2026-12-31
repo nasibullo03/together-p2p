@@ -29,7 +29,9 @@ jobs:
       - name: Run unit tests & lint (github & play flavors)
         run: |
           chmod +x gradlew
-          ./gradlew :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest :app:lintGithubDebug :app:lintPlayDebug
+          ./gradlew :app:testGithubDebugUnitTest --max-workers=1
+          ./gradlew :app:testPlayDebugUnitTest --max-workers=1
+          ./gradlew :app:lintGithubDebug :app:lintPlayDebug --max-workers=2
 
       - name: Assemble debug & R8 release APKs, verify 16KB ELF alignment & play flavor isolation
         run: |

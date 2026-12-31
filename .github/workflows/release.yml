@@ -36,9 +36,11 @@ jobs:
           TOGETHER_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew :app:testGithubDebugUnitTest :app:testPlayDebugUnitTest :app:lintGithubDebug :app:lintPlayDebug -PrequireReleaseSigning=true
-          ./gradlew :app:assembleGithubRelease :app:assemblePlayRelease -PenableAbiSplits=true -PrequireReleaseSigning=true
-          ./gradlew :app:bundlePlayRelease -PenableAbiSplits=false -PrequireReleaseSigning=true
+          ./gradlew :app:testGithubDebugUnitTest --max-workers=1 -PrequireReleaseSigning=true
+          ./gradlew :app:testPlayDebugUnitTest --max-workers=1 -PrequireReleaseSigning=true
+          ./gradlew :app:lintGithubDebug :app:lintPlayDebug --max-workers=2 -PrequireReleaseSigning=true
+          ./gradlew :app:assembleGithubRelease :app:assemblePlayRelease -PenableAbiSplits=true -PrequireReleaseSigning=true --max-workers=2
+          ./gradlew :app:bundlePlayRelease -PenableAbiSplits=false -PrequireReleaseSigning=true --max-workers=2
 
       - name: Prepare artifacts, R8 mappings, checksums, and verify signing fingerprint
         run: |

@@ -1,3 +1,4 @@
+import java.time.Duration
 import java.util.Properties
 
 plugins {
@@ -119,6 +120,11 @@ android {
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
+            all {
+                it.maxHeapSize = "1536m"
+                it.jvmArgs("-XX:+UseG1GC")
+                it.timeout.set(Duration.ofMinutes(8))
+            }
         }
     }
 

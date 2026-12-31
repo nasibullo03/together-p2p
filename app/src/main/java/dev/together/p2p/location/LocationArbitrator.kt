@@ -72,7 +72,7 @@ class LocationArbitrator {
         if (!isValidSample(candidate)) return null
         val prev = lastAccepted
         if (prev == null) {
-            if (candidate.accuracyMeters > MAX_INITIAL_ACCURACY_METERS) return null
+            if (candidate.accuracyMeters > minOf(MAX_INITIAL_ACCURACY_METERS, 250f)) return null
             lastAccepted = candidate
             pendingOutlier = null
             return candidate
@@ -83,14 +83,32 @@ class LocationArbitrator {
         if (dtSec < -5.0) return null
         if (nowUtcMs - candidate.timeUtcMs > 300_000L && nowUtcMs - prev.timeUtcMs < 60_000L) return null
 
-        // Do not allow coarse network jumps to contaminate a recent fix
-        val isCoarse = !candidate.provider.equals("gps", ignoreCase = true)
-        if (prev.provider.equals("gps", ignoreCase = true) && dtSec < 45.0) {
-            if (isCoarse && candidate.accuracyMeters > max(65f, prev.accuracyMeters * 3.5f)) {
+        val isGps = candidate.provider.equals("gps", ignoreCase = true)
+        val isCoarse = !isGps
+
+        // Allow a fresh crisp GPS lock to cleanly replace a noisy initial/coarse seed
+        if (prev.accuracyMeters >= 45f && candidate.accuracyMeters <= 25f &&
+            (isGps || candidate.accuracyMeters * 2.5f <= prev.accuracyMeters)
+        ) {
+            val jumpDist = GeoMath.distanceMeters(prev.lat, prev.lng, candidate.lat, candidate.lng)
+            if (jumpDist <= max(1_500.0, prev.accuracyMeters * 3.0) || dtSec >= 5.0) {
+                lastAccepted = candidate
+                pendingOutlier = null
+                return candidate
+            }
+        }
+
+        // Do not allow coarse network/fused jumps to contaminate a recent accurate fix
+        if (prev.provider.equals("gps", ignoreCase = true) && dtSec < 180.0) {
+            if (isCoarse && candidate.accuracyMeters > max(35f, prev.accuracyMeters * 2.5f)) {
+                return null
+            }
+        } else if (prev.accuracyMeters <= 35f && dtSec < 180.0) {
+            if (isCoarse && candidate.accuracyMeters > max(50f, prev.accuracyMeters * 2.5f)) {
                 return null
             }
         }
-        if (candidate.accuracyMeters > max(180f, prev.accuracyMeters * 4f) && dtSec < 30.0) {
+        if (candidate.accuracyMeters > max(120f, prev.accuracyMeters * 3.5f) && dtSec < 300.0) {
             return null
         }
 
@@ -99,12 +117,21 @@ class LocationArbitrator {
         val maxReasonableSlack = minOf(120f, candidate.accuracyMeters + prev.accuracyMeters)
         val impliedSpeed = max(0.0, distMeters - maxReasonableSlack) / effectiveDt
 
-        if (distMeters > 200.0 && impliedSpeed > MAX_PLAUSIBLE_SPEED_MPS) {
+        val isFastTeleport = distMeters > 200.0 && impliedSpeed > MAX_PLAUSIBLE_SPEED_MPS
+        val hasTrustedGpsMotion = isGps && candidate.accuracyMeters <= 18f &&
+            dtSec >= 10.0 && impliedSpeed <= 18.0 && (candidate.speedMps > 0.5f || distMeters > 250.0)
+        val isMediumSuspiciousJump = !hasTrustedGpsMotion &&
+            distMeters > max(45.0, (prev.accuracyMeters + candidate.accuracyMeters) * 1.15) &&
+            (isCoarse || candidate.accuracyMeters > 24f || (distMeters <= 250.0 && dtSec < 25.0 && impliedSpeed > 6.0 && candidate.speedMps <= 0.3f))
+
+        if (isFastTeleport || isMediumSuspiciousJump) {
             val pending = pendingOutlier
             val rawPendingDt = pending?.let { elapsedSecondsBetween(it, candidate) } ?: -1.0
             if (pending != null && rawPendingDt in 0.25..120.0) {
                 val distFromPending = GeoMath.distanceMeters(pending.lat, pending.lng, candidate.lat, candidate.lng)
-                val maxMoveFromPending = rawPendingDt * MAX_PLAUSIBLE_SPEED_MPS + minOf(120f, candidate.accuracyMeters + pending.accuracyMeters) + 60.0
+                val speedBound = if (isFastTeleport) MAX_PLAUSIBLE_SPEED_MPS else 18.0
+                val slackBound = minOf(90f, candidate.accuracyMeters + pending.accuracyMeters) + 45.0
+                val maxMoveFromPending = rawPendingDt * speedBound + slackBound
                 if (distFromPending <= maxMoveFromPending) {
                     lastAccepted = candidate
                     pendingOutlier = null

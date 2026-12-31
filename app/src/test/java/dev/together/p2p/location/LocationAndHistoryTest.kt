@@ -11,6 +11,7 @@ import dev.together.p2p.protocol.PeerMessage
 import dev.together.p2p.storage.AppDatabase
 import dev.together.p2p.storage.MovementHistoryRecorder
 import dev.together.p2p.storage.MovementPointEntity
+import dev.together.p2p.storage.SharedPlaceEntity
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -195,5 +196,111 @@ class LocationAndHistoryTest {
         assertFalse(paused.torAwake)
         assertEquals(TorCycleAction.SLEEP, paused.cycleAction)
         assertTrue(paused.shouldStopService)
+    }
+
+    @Test
+    fun arbitratorBlocksMedium50To200mJumpsWithoutConfirmationAndUpgradesCoarseSeed() {
+        val arb = LocationArbitrator()
+        val t0 = 1_000_000_000L
+        val utc0 = 1_700_000_000_000L
+
+        // Initial coarse 150m seed ~150m away from true position
+        val coarseSeed = RawLocationSample(40.28135, 69.62000, 150f, 0f, 0f, t0, utc0, "fused")
+        assertNotNull(arb.evaluate(coarseSeed, nowUtcMs = utc0 + 100L))
+
+        // Crisp 10m GPS lock replaces coarse seed immediately
+        val crispGps = RawLocationSample(40.28000, 69.62000, 10f, 0f, 0f, t0 + 5_000_000_000L, utc0 + 5_000L, "gps")
+        assertNotNull("Crisp GPS lock must replace coarse initial seed", arb.evaluate(crispGps, nowUtcMs = utc0 + 5_100L))
+
+        // Noisy fused 45m fix 120m away is rejected right away when holding fresh 10m GPS
+        val noisyFused = RawLocationSample(40.28110, 69.62000, 45f, 0f, 0f, t0 + 25_000_000_000L, utc0 + 25_000L, "fused")
+        assertNull("Coarse fused jump must not contaminate fresh GPS", arb.evaluate(noisyFused, nowUtcMs = utc0 + 25_100L))
+
+        // Suspicious 100m fused bounce even at 20m claimed accuracy requires 2-of-2 confirmation
+        val bounce1 = RawLocationSample(40.28090, 69.62000, 20f, 0f, 0f, t0 + 40_000_000_000L, utc0 + 40_000L, "fused")
+        assertNull("Unconfirmed medium fused jump must be buffered", arb.evaluate(bounce1, nowUtcMs = utc0 + 40_100L))
+
+        // Genuine 2nd fix confirming real movement ~100m north IS accepted
+        val confirm2 = RawLocationSample(40.28095, 69.62005, 18f, 1.2f, 0f, t0 + 55_000_000_000L, utc0 + 55_000L, "gps")
+        assertNotNull("2-of-2 confirmed move must be accepted", arb.evaluate(confirm2, nowUtcMs = utc0 + 55_100L))
+    }
+
+    @Test
+    fun kalmanFilterReplacesCoarseSeedAndResistsStationaryImpliedSpeedPull() {
+        val kf = LocationKalmanFilter()
+        val now = 1_700_010_000_000L
+
+        // Coarse seed 150m north
+        kf.update(
+            RawLocationSample(40.28135, 69.62000, 120f, 0f, 0f, 10_000_000_000L, now, "network"),
+            nowUtcMs = now,
+        )
+
+        // Accurate GPS fix at true home snaps straight to home instead of staying 75m off
+        val snapped = kf.update(
+            RawLocationSample(40.28000, 69.62000, 8f, 0f, 0f, 15_000_000_000L, now + 5_000L, "gps"),
+            nowUtcMs = now + 5_000L,
+            hasRealSpeed = true,
+            stationaryHint = true,
+        )
+        assertTrue(
+            "Coarse seed should snap cleanly to crisp GPS, err=${GeoMath.distanceMeters(snapped.lat, snapped.lng, 40.28000, 69.62000)}",
+            GeoMath.distanceMeters(snapped.lat, snapped.lng, 40.28000, 69.62000) < 2.0,
+        )
+
+        // Stationary 35m fused bounce with stationaryHint & zero speed must not pull smoothed position into outlier
+        val pulled = kf.update(
+            RawLocationSample(40.28032, 69.62000, 22f, 0f, 0f, 45_000_000_000L, now + 35_000L, "fused"),
+            nowUtcMs = now + 35_000L,
+            hasRealSpeed = false,
+            stationaryHint = true,
+        )
+        val driftM = GeoMath.distanceMeters(pulled.lat, pulled.lng, 40.28000, 69.62000)
+        assertTrue("Stationary bounce must be strongly damped (<= 10m), got $driftM", driftM <= 10.0)
+    }
+
+    @Test
+    fun sharedPlaceMonitorAccuracySlackAndDepartureGuardStopFalseHomeDepartures() {
+        val home = SharedPlaceEntity("home", "Дом", "🏠", 40.2800, 69.6200, 100f, 1_000L, isDeleted = false)
+        val places = listOf(home)
+        val guard = PlaceDepartureGuard()
+
+        // 180m noisy fix with 80m uncertainty circle still touches 135m band -> stays inside Home
+        val coarseDrift = SharedPlaceMonitor.evaluatePartnerPlace(
+            lat = 40.28162,
+            lng = 69.62000,
+            isPaused = false,
+            places = places,
+            previousPlaceId = "home",
+            accuracyMeters = 80f,
+        )
+        assertEquals("home", coarseDrift.currentPlace?.placeId)
+        assertNull(coarseDrift.departedPlace)
+
+        // Single borderline jump 165m away at 25m accuracy is buffered by departure guard
+        val rawJump1 = SharedPlaceMonitor.evaluatePartnerPlace(
+            lat = 40.28148,
+            lng = 69.62000,
+            isPaused = false,
+            places = places,
+            previousPlaceId = "home",
+            accuracyMeters = 25f,
+        )
+        val guarded1 = guard.confirmEvaluation(rawJump1, 40.28148, 69.62000, 25f, "home", places, 100_000L)
+        assertEquals("home", guarded1.currentPlace?.placeId)
+        assertNull(guarded1.departedPlace)
+
+        // Second sustained outside fix 20s later confirms genuine departure
+        val rawLeave2 = SharedPlaceMonitor.evaluatePartnerPlace(
+            lat = 40.28180,
+            lng = 69.62000,
+            isPaused = false,
+            places = places,
+            previousPlaceId = "home",
+            accuracyMeters = 20f,
+        )
+        val guarded2 = guard.confirmEvaluation(rawLeave2, 40.28180, 69.62000, 20f, "home", places, 120_000L)
+        assertNull(guarded2.currentPlace)
+        assertEquals("home", guarded2.departedPlace?.placeId)
     }
 }

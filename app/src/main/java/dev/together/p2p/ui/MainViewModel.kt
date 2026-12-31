@@ -605,6 +605,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isPaused = partner.isPaused,
                     places = activePlaces,
                     previousPlaceId = partner.currentPlaceId,
+                    accuracyMeters = partner.accuracyMeters,
                 )
                 partner.copy(
                     currentPlaceId = eval.currentPlace?.placeId,
@@ -666,6 +667,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isPaused = partner.isPaused,
                     places = remainingActive,
                     previousPlaceId = if (partner.currentPlaceId == placeId) null else partner.currentPlaceId,
+                    accuracyMeters = partner.accuracyMeters,
                 )
                 partner.copy(
                     currentPlaceId = eval.currentPlace?.placeId,

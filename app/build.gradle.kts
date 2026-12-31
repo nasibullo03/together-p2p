@@ -42,8 +42,8 @@ android {
         applicationId = "dev.together.p2p"
         minSdk = 29
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.5.1"
+        versionCode = 9
+        versionName = "1.5.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("boolean", "ENABLE_GOOGLE_MAPS", enableGoogleMaps.toString())

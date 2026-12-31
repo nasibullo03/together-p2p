@@ -457,15 +457,26 @@ class AppContainer internal constructor(
         peerChannelManager.activityStateProvider = {
             locationEngine.latestFix.value?.activityState ?: dev.together.p2p.protocol.ActivityState.STILL
         }
-        peerChannelManager.evaluatePartnerPlace = { lat, lng, isPaused ->
+        val partnerDepartureGuard = dev.together.p2p.location.PlaceDepartureGuard()
+        val evaluatePlaceWithGuard: suspend (Double, Double, Boolean, Float?, Long) -> PeerChannelManager.PartnerPlaceAssignment? = { lat, lng, isPaused, accMeters, tsUtcMs ->
             val prev = partnerDao().getPartnerState()
             val places = sharedPlaceDao().listActiveOnce()
-            val res = SharedPlaceMonitor.evaluatePartnerPlace(
+            val rawEval = SharedPlaceMonitor.evaluatePartnerPlace(
                 lat = lat,
                 lng = lng,
                 isPaused = isPaused,
                 places = places,
                 previousPlaceId = prev?.currentPlaceId,
+                accuracyMeters = accMeters,
+            )
+            val res = partnerDepartureGuard.confirmEvaluation(
+                eval = rawEval,
+                lat = lat,
+                lng = lng,
+                accuracyMeters = accMeters,
+                previousPlaceId = prev?.currentPlaceId,
+                places = places,
+                timestampUtcMs = tsUtcMs,
             )
             val settingsNow = prefsStore.loadSettings()
             if (res.newlyArrivedPlace != null && settingsNow.placeArrivalNotificationsEnabled) {
@@ -490,6 +501,12 @@ class AppContainer internal constructor(
                 placeName = res.currentPlace?.name,
                 placeEmoji = res.currentPlace?.emoji,
             )
+        }
+        peerChannelManager.evaluatePartnerPlaceDetailed = { lat, lng, isPaused, accMeters, tsUtcMs ->
+            evaluatePlaceWithGuard(lat, lng, isPaused, accMeters, tsUtcMs)
+        }
+        peerChannelManager.evaluatePartnerPlace = { lat, lng, isPaused ->
+            evaluatePlaceWithGuard(lat, lng, isPaused, null, System.currentTimeMillis())
         }
         peerChannelManager.onMoodNoteReceived = { note ->
             val now = System.currentTimeMillis()
@@ -567,6 +584,7 @@ class AppContainer internal constructor(
                         isPaused = prev.isPaused,
                         places = active,
                         previousPlaceId = prev.currentPlaceId,
+                        accuracyMeters = prev.accuracyMeters,
                     )
                     prev.copy(
                         currentPlaceId = eval.currentPlace?.placeId,

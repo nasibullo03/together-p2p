@@ -115,12 +115,15 @@ class LocationForegroundService : Service() {
         }
 
         motionDetector = MotionDetector(this) {
-            controller.onSignificantMotion(System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            controller.onSignificantMotion(now)
+            locationEngine.notifySignificantMotion(now)
             applyCurrentPollProfile()
             locationEngine.requestFreshFix(notifyListeners = false) { fresh ->
                 scope.launch(Dispatchers.IO) { publishSmoothedFix(fresh, force = true) }
             }
         }
+        locationEngine.setHasMotionSensor(motionDetector.hasSignificantMotionSensor())
 
         createNotificationChannel()
     }

@@ -14,6 +14,8 @@ class MotionDetector(
     private val sigSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)
     @Volatile private var active = false
 
+    fun hasSignificantMotionSensor(): Boolean = sigSensor != null
+
     private val triggerListener = object : TriggerEventListener() {
         override fun onTrigger(event: TriggerEvent?) {
             if (!active) return

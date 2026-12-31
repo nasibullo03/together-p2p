@@ -9,6 +9,8 @@ import dev.together.p2p.diagnostics.DiagnosticLevel
 import dev.together.p2p.diagnostics.DiagnosticLogger
 import dev.together.p2p.diagnostics.DiagnosticPrivacyFilter
 import dev.together.p2p.diagnostics.DiagnosticResult
+import dev.together.p2p.location.LocationArbitrator
+import dev.together.p2p.location.RawLocationSample
 import dev.together.p2p.protocol.ActivityState
 import dev.together.p2p.protocol.FrameCodec
 import dev.together.p2p.protocol.NoiseSession
@@ -150,6 +152,7 @@ class PeerChannelManager(
     val incomingMessages: SharedFlow<PeerMessage> = _incomingMessages.asSharedFlow()
 
     private val avatarChunks = mutableMapOf<String, MutableMap<Int, ByteArray>>()
+    private val partnerLocationArbitrator = LocationArbitrator()
 
     var onPingNowReceived: (() -> Unit)? = null
     var onPeerConnected: (() -> Unit)? = null
@@ -157,6 +160,7 @@ class PeerChannelManager(
     var onMoodNoteReceived: (suspend (PeerMessage.MoodNotePacket) -> Unit)? = null
     var onSharedPlaceSyncReceived: (suspend (PeerMessage.SharedPlaceSyncPacket) -> Unit)? = null
     var evaluatePartnerPlace: (suspend (Double, Double, Boolean) -> PartnerPlaceAssignment?)? = null
+    var evaluatePartnerPlaceDetailed: (suspend (lat: Double, lng: Double, isPaused: Boolean, accuracyMeters: Float, timestampUtcMs: Long) -> PartnerPlaceAssignment?)? = null
     var onHistoryMessageReceived: (suspend (PeerMessage) -> Unit)? = null
     var onV2SessionReady: (suspend () -> Unit)? = null
     var onV3SessionReady: (suspend () -> Unit)? = null
@@ -1269,10 +1273,56 @@ class PeerChannelManager(
                 val now = System.currentTimeMillis()
                 val clampedTs = msg.timestampUtcMs.coerceAtMost(now + MAX_PARTNER_CLOCK_SKEW_MS)
                 val prevBefore = partnerDao.getPartnerState()
-                val evalLat = if (msg.isPaused) prevBefore?.lat else msg.lat
-                val evalLng = if (msg.isPaused) prevBefore?.lng else msg.lng
-                val placeAssignment = if (evalLat != null && evalLng != null) {
-                    evaluatePartnerPlace?.invoke(evalLat, evalLng, msg.isPaused)
+                val isOutlierSpike = if (!msg.isPaused && prevBefore != null) {
+                    val partnerProvider = if (msg.accuracyMeters <= 22f) "gps" else "fused"
+                    val candidate = RawLocationSample(
+                        lat = msg.lat,
+                        lng = msg.lng,
+                        accuracyMeters = msg.accuracyMeters.coerceAtLeast(3f),
+                        speedMps = msg.speedMps,
+                        bearingDeg = msg.bearing,
+                        elapsedRealtimeNanos = clampedTs.coerceAtLeast(0L) * 1_000_000L,
+                        timeUtcMs = clampedTs,
+                        provider = partnerProvider,
+                    )
+                    partnerLocationArbitrator.evaluate(candidate, nowUtcMs = now) == null
+                } else {
+                    if (!msg.isPaused && prevBefore == null) {
+                        val partnerProvider = if (msg.accuracyMeters <= 22f) "gps" else "fused"
+                        partnerLocationArbitrator.evaluate(
+                            RawLocationSample(
+                                lat = msg.lat,
+                                lng = msg.lng,
+                                accuracyMeters = msg.accuracyMeters.coerceAtLeast(3f),
+                                speedMps = msg.speedMps,
+                                bearingDeg = msg.bearing,
+                                elapsedRealtimeNanos = clampedTs.coerceAtLeast(0L) * 1_000_000L,
+                                timeUtcMs = clampedTs,
+                                provider = partnerProvider,
+                            ),
+                            nowUtcMs = now,
+                        )
+                    }
+                    false
+                }
+                val evalLat = when {
+                    msg.isPaused -> prevBefore?.lat
+                    isOutlierSpike -> prevBefore?.lat
+                    else -> msg.lat
+                }
+                val evalLng = when {
+                    msg.isPaused -> prevBefore?.lng
+                    isOutlierSpike -> prevBefore?.lng
+                    else -> msg.lng
+                }
+                val placeAssignment = if (evalLat != null && evalLng != null && (!isOutlierSpike || msg.isPaused)) {
+                    evaluatePartnerPlaceDetailed?.invoke(
+                        evalLat,
+                        evalLng,
+                        msg.isPaused,
+                        msg.accuracyMeters,
+                        clampedTs,
+                    ) ?: evaluatePartnerPlace?.invoke(evalLat, evalLng, msg.isPaused)
                 } else {
                     null
                 }
@@ -1298,30 +1348,33 @@ class PeerChannelManager(
                         avatarSha256 = null,
                         avatarPath = null,
                     )
-                    val nextLat = if (msg.isPaused) prev?.lat else msg.lat
-                    val nextLng = if (msg.isPaused) prev?.lng else msg.lng
+                    val keepPrevCoords = msg.isPaused || (isOutlierSpike && prev?.lat != null && prev.lng != null)
+                    val nextLat = if (keepPrevCoords) prev?.lat else msg.lat
+                    val nextLng = if (keepPrevCoords) prev?.lng else msg.lng
                     val nextPlaceId = if (placeAssignment != null) placeAssignment.placeId else if (msg.isPaused) null else base.currentPlaceId
                     val nextPlaceName = if (placeAssignment != null) placeAssignment.placeName else if (msg.isPaused) null else base.currentPlaceName
                     val nextPlaceEmoji = if (placeAssignment != null) placeAssignment.placeEmoji else if (msg.isPaused) null else base.currentPlaceEmoji
                     base.copy(
                         lat = nextLat,
                         lng = nextLng,
-                        accuracyMeters = if (msg.isPaused) prev?.accuracyMeters else msg.accuracyMeters,
+                        accuracyMeters = if (keepPrevCoords) prev?.accuracyMeters else msg.accuracyMeters,
                         batteryPct = safeBattery,
                         isCharging = safeBattery != null && msg.isCharging,
                         isPaused = msg.isPaused,
                         lastSeenUtcMs = maxOf(prev?.lastSeenUtcMs ?: 0L, clampedTs),
-                        speedMps = if (msg.isPaused) 0f else msg.speedMps.coerceIn(0f, 150f),
-                        bearingDeg = if (msg.isPaused) (prev?.bearingDeg ?: 0f) else ((msg.bearing % 360f) + 360f) % 360f,
-                        activityState = if (msg.isPaused) ActivityState.STILL.name else msg.activityState.name,
+                        speedMps = if (keepPrevCoords) 0f else msg.speedMps.coerceIn(0f, 150f),
+                        bearingDeg = if (keepPrevCoords) (prev?.bearingDeg ?: 0f) else ((msg.bearing % 360f) + 360f) % 360f,
+                        activityState = if (keepPrevCoords) (prev?.activityState ?: ActivityState.STILL.name) else msg.activityState.name,
                         lastLocationUtcMs = clampedTs,
                         currentPlaceId = nextPlaceId,
                         currentPlaceName = nextPlaceName,
                         currentPlaceEmoji = nextPlaceEmoji,
                     )
                 }
-                ensureHistoryDispatcherStarted()
-                historyDispatchChannel.trySend(msg)
+                if (!isOutlierSpike) {
+                    ensureHistoryDispatcherStarted()
+                    historyDispatchChannel.trySend(msg)
+                }
                 sendAck(output, session, msg.seqId)
             }
             is PeerMessage.ProfilePacket -> {

@@ -60,7 +60,14 @@ class SystemLocationTracker(
     private val listener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
             if (!LocationArbitrator.isValidSample(location.toRawSample())) return
-            lastReportedLocation = location
+            val prev = lastReportedLocation
+            val prevIsRecentGps = prev != null &&
+                prev.provider == LocationManager.GPS_PROVIDER &&
+                (SystemClock.elapsedRealtimeNanos() - prev.elapsedRealtimeNanos) < 60_000_000_000L &&
+                (!prev.hasAccuracy() || prev.accuracy <= 35f)
+            if (location.provider == LocationManager.GPS_PROVIDER || !prevIsRecentGps) {
+                lastReportedLocation = location
+            }
             onLocation(location)
         }
 
@@ -91,15 +98,36 @@ class SystemLocationTracker(
                 return
             }
             var subscribed = 0
+            val safeIntervalMs = intervalMs.coerceAtLeast(3_000L)
+            val safeMinDistance = minDistanceMeters.coerceAtLeast(0f)
             for (provider in providers) {
                 runCatching {
-                    locationManager.requestLocationUpdates(
-                        provider,
-                        intervalMs.coerceAtLeast(3_000L),
-                        minDistanceMeters.coerceAtLeast(0f),
-                        listener,
-                        Looper.getMainLooper(),
-                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val quality = if (provider == LocationManager.GPS_PROVIDER || safeIntervalMs <= 15_000L) {
+                            android.location.LocationRequest.QUALITY_HIGH_ACCURACY
+                        } else {
+                            android.location.LocationRequest.QUALITY_BALANCED_POWER_ACCURACY
+                        }
+                        val req = android.location.LocationRequest.Builder(safeIntervalMs)
+                            .setMinUpdateDistanceMeters(safeMinDistance)
+                            .setQuality(quality)
+                            .build()
+                        locationManager.requestLocationUpdates(
+                            provider,
+                            req,
+                            context.mainExecutor,
+                            listener,
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        locationManager.requestLocationUpdates(
+                            provider,
+                            safeIntervalMs,
+                            safeMinDistance,
+                            listener,
+                            Looper.getMainLooper(),
+                        )
+                    }
                 }.onSuccess {
                     subscribed++
                 }.onFailure { err ->
@@ -158,10 +186,17 @@ class SystemLocationTracker(
             val fallbackSignal = CancellationSignal().also { perProviderSignals += it }
             requestSingleFromProvider(fallback, fallbackSignal) { loc ->
                 val current = lastReportedLocation
+                val recentGps = current != null &&
+                    current.provider == LocationManager.GPS_PROVIDER &&
+                    (SystemClock.elapsedRealtimeNanos() - current.elapsedRealtimeNanos) < 60_000_000_000L &&
+                    (!current.hasAccuracy() || current.accuracy <= 35f)
                 val recentPrimary = current != null &&
-                    (current.provider == primary || current.provider == LocationManager.GPS_PROVIDER) &&
-                    (SystemClock.elapsedRealtimeNanos() - current.elapsedRealtimeNanos) < 15_000_000_000L
-                if (!recentPrimary || (loc.hasAccuracy() && loc.accuracy <= 25f)) {
+                    current.provider == primary &&
+                    (SystemClock.elapsedRealtimeNanos() - current.elapsedRealtimeNanos) < 30_000_000_000L &&
+                    (!current.hasAccuracy() || current.accuracy <= 35f)
+                // Never overwrite a fresh GPS fix with a fallback provider (network/fused often reports false <=25m indoor fixes)
+                val incomingIsGps = loc.provider == LocationManager.GPS_PROVIDER
+                if ((!recentGps && !recentPrimary) || incomingIsGps) {
                     lastReportedLocation = loc
                     onFix(loc)
                 }
@@ -310,23 +345,24 @@ class SystemLocationTracker(
 
     private fun selectProviders(includeAllEnabled: Boolean = false): List<String> {
         val list = mutableListOf<String>()
+        runCatching {
+            if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                list.add(LocationManager.GPS_PROVIDER)
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val hasFused = runCatching {
                 locationManager.isProviderEnabled(LocationManager.FUSED_PROVIDER)
             }.getOrDefault(false)
             if (hasFused) {
                 list.add(LocationManager.FUSED_PROVIDER)
-                if (!includeAllEnabled) return list
             }
         }
-        runCatching {
-            if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                list.add(LocationManager.GPS_PROVIDER)
-            }
-        }
-        runCatching {
-            if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                list.add(LocationManager.NETWORK_PROVIDER)
+        if (includeAllEnabled || list.isEmpty()) {
+            runCatching {
+                if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                    list.add(LocationManager.NETWORK_PROVIDER)
+                }
             }
         }
         return list

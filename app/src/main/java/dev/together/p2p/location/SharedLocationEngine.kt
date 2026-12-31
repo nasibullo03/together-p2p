@@ -1,7 +1,16 @@
 package dev.together.p2p.location
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
+import android.location.GnssStatus
 import android.location.Location
+import android.location.LocationManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import androidx.core.content.ContextCompat
 import dev.together.p2p.diagnostics.DiagnosticComponent
 import dev.together.p2p.diagnostics.DiagnosticEventId
 import dev.together.p2p.diagnostics.DiagnosticLevel
@@ -23,12 +32,49 @@ class SharedLocationEngine(
     private val diagnosticLogger: DiagnosticLogger? = null,
 ) {
     private val appContext = context.applicationContext
+    private val locationManager = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
     private val arbitrator = LocationArbitrator()
     private val kalman = LocationKalmanFilter()
     private val listeners = CopyOnWriteArrayList<(SmoothedFix) -> Unit>()
 
     @Volatile
     private var activeLocationStateLabel: String = "TRACKING"
+
+    @Volatile
+    private var hasMotionSensor: Boolean = false
+
+    @Volatile
+    private var trackingStartedUtcMs: Long = 0L
+
+    @Volatile
+    private var lastMotionUtcMs: Long = 0L
+
+    @Volatile
+    private var lastGnssUsedInFixCount: Int = 0
+
+    @Volatile
+    private var lastGnssStatusUtcMs: Long = 0L
+
+    @Volatile
+    private var gnssRegistered: Boolean = false
+
+    @Volatile
+    private var lastAcceptedProvider: String? = null
+
+    private val gnssCallback = object : GnssStatus.Callback() {
+        override fun onSatelliteStatusChanged(status: GnssStatus) {
+            var used = 0
+            for (i in 0 until status.satelliteCount) {
+                if (status.usedInFix(i)) used++
+            }
+            lastGnssUsedInFixCount = used
+            lastGnssStatusUtcMs = System.currentTimeMillis()
+        }
+
+        override fun onStopped() {
+            lastGnssUsedInFixCount = 0
+        }
+    }
 
     private val _latestFix = MutableStateFlow<SmoothedFix?>(null)
     val latestFix: StateFlow<SmoothedFix?> = _latestFix.asStateFlow()
@@ -49,13 +95,59 @@ class SharedLocationEngine(
         },
     )
 
+    fun setHasMotionSensor(supported: Boolean) {
+        hasMotionSensor = supported
+    }
+
+    fun notifySignificantMotion(nowUtcMs: Long = System.currentTimeMillis()) {
+        hasMotionSensor = true
+        lastMotionUtcMs = nowUtcMs
+    }
+
+    private fun isStationaryHint(nowUtcMs: Long = System.currentTimeMillis()): Boolean {
+        if (!hasMotionSensor || trackingStartedUtcMs <= 0L) return false
+        val refMs = if (lastMotionUtcMs > 0L) lastMotionUtcMs else trackingStartedUtcMs
+        val currentSpeed = _latestFix.value?.speedMps ?: 0f
+        return (nowUtcMs - refMs) > 90_000L && currentSpeed <= 0.35f
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun ensureGnssRegistered() {
+        if (gnssRegistered) return
+        val lm = locationManager ?: return
+        if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                lm.registerGnssStatusCallback(appContext.mainExecutor, gnssCallback)
+            } else {
+                @Suppress("DEPRECATION")
+                lm.registerGnssStatusCallback(gnssCallback, Handler(Looper.getMainLooper()))
+            }
+            gnssRegistered = true
+        }
+    }
+
+    private fun unregisterGnss() {
+        if (!gnssRegistered) return
+        val lm = locationManager ?: return
+        runCatching { lm.unregisterGnssStatusCallback(gnssCallback) }
+        gnssRegistered = false
+        lastGnssUsedInFixCount = 0
+    }
+
     fun addFixListener(listener: (SmoothedFix) -> Unit): () -> Unit {
         listeners.add(listener)
         return { listeners.remove(listener) }
     }
 
     fun ensureStarted(intervalMs: Long, minDistanceM: Float) {
+        if (trackingStartedUtcMs == 0L) {
+            trackingStartedUtcMs = System.currentTimeMillis()
+        }
         seedFromLastKnownIfEmpty()
+        ensureGnssRegistered()
         tracker.start(intervalMs, minDistanceM)
     }
 
@@ -70,6 +162,8 @@ class SharedLocationEngine(
 
     fun stopTracking() {
         tracker.stop()
+        unregisterGnss()
+        trackingStartedUtcMs = 0L
         if (activeLocationStateLabel != "PAUSED") {
             diagnosticLogger?.updateStates(locationState = "STOPPED")
         }
@@ -79,6 +173,16 @@ class SharedLocationEngine(
         notifyListeners: Boolean = true,
         onReady: ((SmoothedFix) -> Unit)? = null,
     ) {
+        val current = _latestFix.value
+        val now = System.currentTimeMillis()
+        if (current != null &&
+            lastAcceptedProvider.equals(LocationManager.GPS_PROVIDER, ignoreCase = true) &&
+            current.accuracyMeters <= 25f &&
+            (now - current.timestampUtcMs) < 25_000L
+        ) {
+            onReady?.invoke(current)
+            return
+        }
         tracker.requestFreshFix { rawLoc ->
             val smoothed = processLocation(rawLoc, notifyListeners = notifyListeners)
             if (smoothed != null) {
@@ -106,9 +210,24 @@ class SharedLocationEngine(
     }
 
     fun processLocation(location: Location, notifyListeners: Boolean = true): SmoothedFix? {
+        val now = System.currentTimeMillis()
+        val isGps = location.provider.equals(LocationManager.GPS_PROVIDER, ignoreCase = true)
+        val current = _latestFix.value
+        val hasGnssLock = (now - lastGnssStatusUtcMs) < 20_000L && lastGnssUsedInFixCount >= 4
+        if (!isGps && hasGnssLock && current != null && (now - current.timestampUtcMs) < 45_000L) {
+            return null
+        }
+
         val sample = location.toRawSample()
-        val accepted = arbitrator.evaluate(sample) ?: return null
-        val smoothed = kalman.update(accepted)
+        val accepted = arbitrator.evaluate(sample, nowUtcMs = now) ?: return null
+        lastAcceptedProvider = accepted.provider
+        val hasRealSpeed = location.hasSpeed() && location.speed.isFinite()
+        val smoothed = kalman.update(
+            sample = accepted,
+            nowUtcMs = now,
+            hasRealSpeed = hasRealSpeed,
+            stationaryHint = isStationaryHint(now),
+        )
         _latestFix.value = smoothed
         diagnosticLogger?.updateStates(
             locationState = activeLocationStateLabel,

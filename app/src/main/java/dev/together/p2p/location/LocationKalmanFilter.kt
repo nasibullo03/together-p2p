@@ -46,7 +46,12 @@ class LocationKalmanFilter {
     }
 
     @Synchronized
-    fun update(sample: RawLocationSample, nowUtcMs: Long = System.currentTimeMillis()): SmoothedFix {
+    fun update(
+        sample: RawLocationSample,
+        nowUtcMs: Long = System.currentTimeMillis(),
+        hasRealSpeed: Boolean = false,
+        stationaryHint: Boolean = false,
+    ): SmoothedFix {
         val fixUtcMs = resolveFixTimestamp(sample.timeUtcMs, nowUtcMs)
         val clampedAcc = sample.accuracyMeters.coerceIn(3f, 500f)
 
@@ -61,18 +66,33 @@ class LocationKalmanFilter {
             return currentSnapshot(sample, fixUtcMs)
         }
 
+        // Replace an initial coarse seed (>40m uncertainty) cleanly when a sharp GPS lock arrives
+        val currentRadiusM = sqrt(varianceM2)
+        val isGpsSample = sample.provider.equals("gps", ignoreCase = true)
+        if (currentRadiusM > 40.0 && clampedAcc <= 22f && (isGpsSample || clampedAcc * 2.5 < currentRadiusM)) {
+            initializeState(sample, clampedAcc, fixUtcMs, nowUtcMs)
+            return currentSnapshot(sample, fixUtcMs)
+        }
+
         val distFromEstimate = GeoMath.distanceMeters(lat, lng, sample.lat, sample.lng)
         val impliedSpeed = (distFromEstimate / max(0.5, dtSec)).toFloat().coerceAtMost(45f)
         val safeSampleSpeed = if (sample.speedMps.isFinite()) sample.speedMps.coerceAtLeast(0f) else 0f
         val safeSampleBearing = if (sample.bearingDeg.isFinite()) sample.bearingDeg else 0f
-        val observedSpeed = if (safeSampleSpeed > 0.25f) safeSampleSpeed.coerceAtMost(50f) else impliedSpeed
+        val observedSpeed = when {
+            safeSampleSpeed > 0.25f -> safeSampleSpeed.coerceAtMost(50f)
+            hasRealSpeed && safeSampleSpeed <= 0.25f -> 0f
+            stationaryHint -> 0f
+            isGpsSample && clampedAcc <= 20f -> impliedSpeed
+            else -> impliedSpeed.coerceAtMost(0.8f)
+        }
 
-        // Boost process noise when user genuinely accelerates past current uncertainty radius
+        // Boost process noise only when user genuinely accelerates with credible velocity/precision
         val baseNoiseMps = when {
             observedSpeed >= 4.0f -> observedSpeed.coerceAtMost(28f)
             observedSpeed >= 0.9f -> 2.2f
-            distFromEstimate > max(20.0, 2.5 * sqrt(varianceM2)) && clampedAcc <= 20f -> 3.0f
-            else -> 0.5f
+            !stationaryHint && isGpsSample && distFromEstimate > max(20.0, 2.5 * currentRadiusM) && clampedAcc <= 16f -> 3.0f
+            stationaryHint || (hasRealSpeed && safeSampleSpeed <= 0.25f) -> 0.1f
+            else -> 0.35f
         }
         val sigmaDelta = baseNoiseMps * dtSec.coerceAtMost(30.0)
         val predictedVariance = varianceM2 + sigmaDelta * sigmaDelta
